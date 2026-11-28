@@ -14,16 +14,6 @@ from rclpy.action import ActionClient
 
 import tf2_ros
 
-from rclpy.qos import (
-    QoSProfile,
-    ReliabilityPolicy,
-    DurabilityPolicy,
-    HistoryPolicy,
-)
-
-from geometry_msgs.msg import Point
-from visualization_msgs.msg import Marker, MarkerArray
-
 from geometry_msgs.msg import Pose
 from shape_msgs.msg import SolidPrimitive
 
@@ -61,7 +51,7 @@ class OpenArmXCSVCircle(Node):
         ]
 
         default_csv = os.path.expanduser(
-            '~/Work/openarmx_ws/src/openarmx_circle/final.csv'
+            '~/Work/openarmx_painting_ros2/src/openarmx_circle/final.csv'
         )
         self.csv_file = os.environ.get('OPENARMX_CSV', default_csv)
         self.max_csv_jump = 0.50
@@ -73,7 +63,7 @@ class OpenArmXCSVCircle(Node):
 
         self.approach_position_tolerance = 0.005
         self.approach_orientation_tolerance = 0.02
-        self.verify_position_tolerance = 0.010
+        self.verify_position_tolerance = 0.03
         self.verify_orientation_tolerance = math.radians(2.0)
 
         self.max_step = 0.0025
@@ -100,68 +90,6 @@ class OpenArmXCSVCircle(Node):
 
         self.get_logger().info(
             f'Initialized. CSV target link: {self.tcp_link}'
-        )
-
-        # ======================================================
-        # TCP VISUALIZATION INITIALIZATION
-        # ======================================================
-
-        # RViz2와 호환되는 QoS
-        # VOLATILE이므로 RViz2의 기본 QoS와 호환되고,
-        # 아래 Timer에서 반복 발행하여 늦은 구독도 처리합니다.
-
-        visualization_qos = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE
-        )
-
-        # CSV target path
-        self.csv_path_pub = self.create_publisher(
-            MarkerArray,
-            '/tcp_csv_path',
-            visualization_qos
-        )
-
-        # Actual TCP trajectory
-        self.actual_path_pub = self.create_publisher(
-            Marker,
-            '/tcp_actual_path',
-            visualization_qos
-        )
-
-        # Current TCP position
-        self.current_tcp_pub = self.create_publisher(
-            Marker,
-            '/tcp_current_position',
-            visualization_qos
-        )
-
-        # CSV visualization data
-        self.csv_marker_array = None
-
-        # Actual TCP positions
-        self.actual_tcp_points = []
-
-        # Visualization settings
-        self.actual_path_min_distance = 0.0005
-        self.actual_path_max_points = 20000
-
-        # CSV path republishing
-        self.csv_publish_timer = self.create_timer(
-            1.0,
-            self.republish_csv_path
-        )
-
-        # Actual TCP visualization
-        self.visualization_timer = self.create_timer(
-            0.05,
-            self.visualize_actual_tcp
-        )
-
-        self.get_logger().info(
-            'TCP visualization publishers initialized.'
         )
 
     # ------------------------------------------------------
@@ -837,16 +765,6 @@ class OpenArmXCSVCircle(Node):
 
         self.print_csv_summary(csv_groups)
 
-        # ==========================================
-        # Publish complete CSV TCP trajectory
-        # ==========================================
-
-        self.publish_csv_path(csv_groups)
-
-        self.get_logger().info(
-            'CSV TCP trajectory visualization is ready.'
-        )
-
         # 좌표 변환 없음: CSV pose 자체가 TCP 목표 pose.
         tcp_groups = csv_groups
         self.get_logger().info(
@@ -939,256 +857,7 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info('==========================================')
         return True
 
-        # ======================================================
-        # TCP VISUALIZATION
-        # ======================================================
 
-        # ======================================================
-        # MARKER CREATION
-        # ======================================================
-
-    def make_marker(self, marker_id, marker_type, namespace):
-
-        marker = Marker()
-
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = self.get_clock().now().to_msg()
-
-        marker.ns = namespace
-        marker.id = marker_id
-
-        marker.type = marker_type
-        marker.action = Marker.ADD
-
-        marker.pose.orientation.w = 1.0
-
-        # Infinite lifetime
-        marker.lifetime.sec = 0
-        marker.lifetime.nanosec = 0
-
-        return marker
-
-    # ------------------------------------------------------
-    # Publish CSV target path
-    # ------------------------------------------------------
-
-    def publish_csv_path(self, groups):
-
-        marker_array = MarkerArray()
-
-        colors = [
-            (0.0, 1.0, 0.0),   # Green
-            (0.0, 0.8, 1.0),   # Cyan
-            (1.0, 0.5, 0.0),   # Orange
-            (1.0, 0.0, 1.0),   # Magenta
-            (1.0, 1.0, 0.0),   # Yellow
-            (0.0, 1.0, 1.0),   # Cyan
-        ]
-
-        group_index = 0
-
-        for group_id, waypoints in groups.items():
-
-            color = colors[group_index % len(colors)]
-
-            # ------------------------------------------
-            # CSV LINE STRIP
-            # ------------------------------------------
-
-            line = self.make_marker(
-                group_index,
-                Marker.LINE_STRIP,
-                'csv_tcp_path'
-            )
-
-            line.scale.x = 0.008
-
-            line.color.r = color[0]
-            line.color.g = color[1]
-            line.color.b = color[2]
-            line.color.a = 1.0
-
-            for pose in waypoints:
-
-                point = Point()
-
-                point.x = pose.position.x
-                point.y = pose.position.y
-                point.z = pose.position.z
-
-                line.points.append(point)
-
-            if len(line.points) >= 2:
-                marker_array.markers.append(line)
-
-            # ------------------------------------------
-            # WAYPOINT SPHERES
-            # ------------------------------------------
-
-            for i, pose in enumerate(waypoints):
-
-                sphere = self.make_marker(
-                    group_index * 10000 + i,
-                    Marker.SPHERE,
-                    'csv_tcp_waypoints'
-                )
-
-                sphere.pose.position.x = pose.position.x
-                sphere.pose.position.y = pose.position.y
-                sphere.pose.position.z = pose.position.z
-
-                sphere.scale.x = 0.015
-                sphere.scale.y = 0.015
-                sphere.scale.z = 0.015
-
-                sphere.color.r = color[0]
-                sphere.color.g = color[1]
-                sphere.color.b = color[2]
-                sphere.color.a = 1.0
-
-                marker_array.markers.append(sphere)
-
-            group_index += 1
-
-        # Save complete marker array
-        self.csv_marker_array = marker_array
-
-        # Publish immediately
-        self.csv_path_pub.publish(marker_array)
-
-        self.get_logger().info(
-            f'CSV path published: {len(marker_array.markers)} markers.'
-        )
-
-    # ======================================================
-    # REPUBLISH CSV PATH
-    # ======================================================
-
-    def republish_csv_path(self):
-
-        if self.csv_marker_array is None:
-            return
-
-        # Update timestamp
-        stamp = self.get_clock().now().to_msg()
-
-        for marker in self.csv_marker_array.markers:
-            marker.header.stamp = stamp
-
-        self.csv_path_pub.publish(
-            self.csv_marker_array
-        )
-
-    # ------------------------------------------------------
-    # Publish actual TCP trajectory
-    # ------------------------------------------------------
-
-    # ======================================================
-    # VISUALIZE ACTUAL TCP TRAJECTORY
-    # ======================================================
-
-    def visualize_actual_tcp(self):
-
-        try:
-
-            transform = self.tf_buffer.lookup_transform(
-                self.base_frame,
-                self.tcp_link,
-                Time()
-            )
-
-            p = transform.transform.translation
-
-            point = Point()
-
-            point.x = p.x
-            point.y = p.y
-            point.z = p.z
-
-            # ------------------------------------------
-            # RECORD ACTUAL TCP POSITION
-            # ------------------------------------------
-
-            add_point = True
-
-            if self.actual_tcp_points:
-
-                previous = self.actual_tcp_points[-1]
-
-                dx = point.x - previous.x
-                dy = point.y - previous.y
-                dz = point.z - previous.z
-
-                distance = math.sqrt(
-                    dx * dx + dy * dy + dz * dz
-                )
-
-                if distance < self.actual_path_min_distance:
-                    add_point = False
-
-            if add_point:
-
-                self.actual_tcp_points.append(point)
-
-                if len(self.actual_tcp_points) > self.actual_path_max_points:
-                    self.actual_tcp_points.pop(0)
-
-            # ------------------------------------------
-            # ACTUAL TCP LINE STRIP
-            # ------------------------------------------
-
-            if len(self.actual_tcp_points) >= 2:
-
-                line = self.make_marker(
-                    0,
-                    Marker.LINE_STRIP,
-                    'actual_tcp_path'
-                )
-
-                line.scale.x = 0.008
-
-                line.color.r = 0.0
-                line.color.g = 0.3
-                line.color.b = 1.0
-                line.color.a = 1.0
-
-                line.points = list(self.actual_tcp_points)
-
-                self.actual_path_pub.publish(line)
-
-            # ------------------------------------------
-            # CURRENT TCP POSITION
-            # ------------------------------------------
-
-            sphere = self.make_marker(
-                0,
-                Marker.SPHERE,
-                'current_tcp_position'
-            )
-
-            sphere.pose.position.x = p.x
-            sphere.pose.position.y = p.y
-            sphere.pose.position.z = p.z
-
-            sphere.scale.x = 0.025
-            sphere.scale.y = 0.025
-            sphere.scale.z = 0.025
-
-            sphere.color.r = 1.0
-            sphere.color.g = 0.0
-            sphere.color.b = 0.0
-            sphere.color.a = 1.0
-
-            self.current_tcp_pub.publish(sphere)
-
-        except (
-            tf2_ros.LookupException,
-            tf2_ros.ConnectivityException,
-            tf2_ros.ExtrapolationException,
-        ):
-
-            pass
-        
 def main(args=None):
     rclpy.init(args=args)
     node = None

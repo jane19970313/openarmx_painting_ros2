@@ -67,7 +67,7 @@ class OpenArmXCSVCircle(Node):
         # --------------------------------------------------
 
         default_csv = os.path.expanduser(
-            '~/Work/openarmx_ws/src/openarmx_circle/'
+            '~/Work/openarmx_painting_ros2/src/openarmx_circle/'
             'spray_circle.csv'
         )
 
