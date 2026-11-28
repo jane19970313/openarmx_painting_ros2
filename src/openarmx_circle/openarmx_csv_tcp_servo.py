@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Real-time, constant path-speed CSV TCP tracker for OpenArmX (ROS 2 Jazzy).
+
+Keeps openarmx_csv_tcp_path.py untouched. MoveGroup is reused only for
+approach and inter-group travel; each painting group is tracked with MoveIt Servo.
+"""
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import TwistStamped
+from rclpy.duration import Duration
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+
+from openarmx_csv_tcp_path import OpenArmXCSVCircle
+
+
+def clamp(value, lo, hi):
+    return max(lo, min(hi, value))
+
+
+def vadd(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def vsub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def vmul(a, k):
+    return (a[0] * k, a[1] * k, a[2] * k)
+
+
+def dot(a, b):
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+
+
+def norm(a):
+    return math.sqrt(dot(a, a))
+
+
+def unit(a):
+    n = norm(a)
+    return vmul(a, 1.0 / n) if n > 1e-12 else (0.0, 0.0, 0.0)
+
+
+def xyz(p):
+    return (p.position.x, p.position.y, p.position.z)
+
+
+def quat(p):
+    return (p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
+
+
+def qnormalize(q):
+    n = math.sqrt(sum(x*x for x in q))
+    if n < 1e-12:
+        raise ValueError("zero quaternion in path")
+    return tuple(x/n for x in q)
+
+
+def slerp(q0, q1, u):
+    q0, q1 = qnormalize(q0), qnormalize(q1)
+    d = sum(a*b for a, b in zip(q0, q1))
+    if d < 0.0:
+        q1 = tuple(-x for x in q1)
+        d = -d
+    d = clamp(d, -1.0, 1.0)
+    if d > 0.9995:
+        return qnormalize(tuple(a + u*(b-a) for a, b in zip(q0, q1)))
+    theta = math.acos(d)
+    st = math.sin(theta)
+    a = math.sin((1-u)*theta)/st
+    b = math.sin(u*theta)/st
+    return tuple(a*x + b*y for x, y in zip(q0, q1))
+
+
+def quaternion_error_vector(q_current, q_target):
+    """Shortest world-frame rotation vector taking current orientation to target."""
+    qc = qnormalize(q_current)
+    qt = qnormalize(q_target)
+    # q_error = q_target * conjugate(q_current)
+    x1, y1, z1, w1 = qt
+    x2, y2, z2, w2 = (-qc[0], -qc[1], -qc[2], qc[3])
+    qe = (
+        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+        w1*z2 + x1*y2 - y1*x2 + z1*w2,
+        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+    )
+    if qe[3] < 0.0:
+        qe = tuple(-x for x in qe)
+    sn = norm(qe[:3])
+    if sn < 1e-10:
+        return (0.0, 0.0, 0.0)
+    angle = 2.0 * math.atan2(sn, clamp(qe[3], -1.0, 1.0))
+    return vmul(qe[:3], angle/sn)
+
+
+class OpenArmXCSVServo(OpenArmXCSVCircle):
+    def __init__(self):
+        super().__init__()
+        self.declare_parameter("path_speed", 0.010)          # m/s; start conservatively
+        self.declare_parameter("control_rate", 100.0)        # Hz
+        self.declare_parameter("position_gain", 2.0)         # 1/s
+        self.declare_parameter("orientation_gain", 2.0)      # 1/s
+        self.declare_parameter("max_correction_speed", 0.020)
+        self.declare_parameter("max_angular_speed", 0.50)    # rad/s
+        self.declare_parameter("path_acceleration", 0.03)     # m/s^2
+        self.declare_parameter("endpoint_tolerance", 0.002)   # m
+        self.declare_parameter("orientation_tolerance_deg", 2.0)
+        self.declare_parameter("servo_topic", "/servo_node/delta_twist_cmds")
+        self.path_speed = float(self.get_parameter("path_speed").value)
+        self.period = 1.0 / float(self.get_parameter("control_rate").value)
+        self.kp = float(self.get_parameter("position_gain").value)
+        self.kr = float(self.get_parameter("orientation_gain").value)
+        self.max_correction = float(self.get_parameter("max_correction_speed").value)
+        self.max_angular = float(self.get_parameter("max_angular_speed").value)
+        self.path_accel = float(self.get_parameter("path_acceleration").value)
+        self.endpoint_tol = float(self.get_parameter("endpoint_tolerance").value)
+        self.orientation_tol = math.radians(
+            float(self.get_parameter("orientation_tolerance_deg").value))
+        topic = str(self.get_parameter("servo_topic").value)
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST, depth=1,
+            reliability=ReliabilityPolicy.RELIABLE)
+        self.twist_pub = self.create_publisher(TwistStamped, topic, qos)
+        self._last_log = 0.0
+
+    def current_pose_now(self):
+        tf = self.tf_buffer.lookup_transform(
+            self.base_frame, self.tcp_link, rclpy.time.Time(),
+            timeout=Duration(seconds=0.03))
+        return self.transform_to_pose(tf)
+
+    @staticmethod
+    def build_path(waypoints):
+        """Build an arc-length lookup table from the CSV polyline; CSV t is ignored."""
+        samples = []
+        cumulative = 0.0
+        for i in range(len(waypoints)-1):
+            p0, p1 = xyz(waypoints[i]), xyz(waypoints[i+1])
+            distance = norm(vsub(p1, p0))
+            if distance < 1e-8:
+                continue
+            q0, q1 = quat(waypoints[i]), quat(waypoints[i+1])
+            if not samples:
+                samples.append((0.0, p0, q0))
+            cumulative += distance
+            samples.append((cumulative, p1, q1))
+        if len(samples) < 2 or cumulative < 1e-6:
+            raise ValueError("Group path has no usable translational length")
+        return samples, cumulative
+
+    @staticmethod
+    def sample_path(samples, s):
+        s = clamp(s, 0.0, samples[-1][0])
+        lo, hi = 0, len(samples)-1
+        while lo + 1 < hi:
+            mid = (lo + hi)//2
+            if samples[mid][0] <= s:
+                lo = mid
+            else:
+                hi = mid
+        a, b = samples[lo], samples[hi]
+        ds = b[0] - a[0]
+        u = 0.0 if ds <= 1e-12 else (s-a[0])/ds
+        pos = vadd(a[1], vmul(vsub(b[1], a[1]), u))
+        q = slerp(a[2], b[2], u)
+        tangent = unit(vsub(b[1], a[1]))
+        return pos, q, tangent
+
+    def publish_twist(self, linear=(0.0, 0.0, 0.0),
+                      angular=(0.0, 0.0, 0.0)):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.base_frame
+        msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z = linear
+        msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z = angular
+        self.twist_pub.publish(msg)
+
+    def track_group(self, group_id, waypoints):
+        samples, total_length = self.build_path(waypoints)
+        self.get_logger().info(
+            f"[SERVO] group={group_id}, length={total_length:.4f} m, "
+            f"requested path speed={self.path_speed:.4f} m/s")
+        s = 0.0
+        speed = 0.0
+        last = time.monotonic()
+        started = time.monotonic()
+        final_q = samples[-1][2]
+        final_p = samples[-1][1]
+        while rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.0)
+            now = time.monotonic()
+            dt = clamp(now-last, 0.001, 0.05)
+            last = now
+            try:
+                actual = self.current_pose_now()
+            except Exception as exc:
+                self.publish_twist()
+                self.get_logger().error(f"TF lost during Servo tracking: {exc}")
+                return False
+
+            actual_p = xyz(actual)
+            remaining = max(0.0, total_length-s)
+            # Smooth stop at the end while holding requested speed on the main path.
+            target_speed = min(self.path_speed,
+                               math.sqrt(max(0.0, 2.0*self.path_accel*remaining)))
+            speed += clamp(target_speed-speed,
+                           -self.path_accel*dt, self.path_accel*dt)
+            s = min(total_length, s + speed*dt)
+
+            desired_p, desired_q, tangent = self.sample_path(samples, s)
+            error = vsub(desired_p, actual_p)
+            # Only cross-track correction is added: it does not alter path progress.
+            along_error = dot(error, tangent)
+            cross_error = vsub(error, vmul(tangent, along_error))
+            correction = vmul(cross_error, self.kp)
+            cn = norm(correction)
+            if cn > self.max_correction:
+                correction = vmul(correction, self.max_correction/cn)
+            linear = vadd(vmul(tangent, speed), correction)
+
+            rot_error = quaternion_error_vector(quat(actual), desired_q)
+            angular = vmul(rot_error, self.kr)
+            an = norm(angular)
+            if an > self.max_angular:
+                angular = vmul(angular, self.max_angular/an)
+
+            self.publish_twist(linear, angular)
+
+            pos_end_error = norm(vsub(final_p, actual_p))
+            ori_end_error = norm(quaternion_error_vector(quat(actual), final_q))
+            if s >= total_length-1e-5 and pos_end_error <= self.endpoint_tol \
+                    and ori_end_error <= self.orientation_tol:
+                self.publish_twist()
+                self.get_logger().info(
+                    f"[SERVO] group {group_id} complete; "
+                    f"endpoint error={pos_end_error*1000:.2f} mm, "
+                    f"elapsed={time.monotonic()-started:.2f}s")
+                return True
+
+            if now-self._last_log > 1.0:
+                self._last_log = now
+                self.get_logger().info(
+                    f"[SERVO] {group_id}: s={s:.3f}/{total_length:.3f} m, "
+                    f"speed={speed:.4f} m/s, cross_track={norm(cross_error)*1000:.2f} mm")
+
+            if time.monotonic()-started > max(60.0, total_length/max(self.path_speed, 1e-4)*5.0):
+                self.publish_twist()
+                self.get_logger().error(f"[SERVO] group {group_id} timed out")
+                return False
+            time.sleep(max(0.0, self.period-(time.monotonic()-now)))
+
+        self.publish_twist()
+        return False
+
+    def run(self):
+        self.get_logger().info("Starting CSV TCP path with MoveIt Servo tracking")
+        if self.path_speed <= 0.0:
+            raise ValueError("path_speed must be > 0")
+        initial_pose = self.get_current_tcp_pose()
+        if initial_pose is None:
+            self.get_logger().error("Cannot read initial TCP pose")
+            return False
+        groups, _metadata = self.load_csv_groups(self.csv_file)
+        self.print_csv_summary(groups)
+        items = list(groups.items())
+
+        first_id, first_points = items[0]
+        self.compare_initial_tcp_pose(first_points[0])
+        if not self.move_to_pose(first_points[0], f"Initial approach to group {first_id}"):
+            return False
+        if not self.verify_pose(first_points[0], "Initial TCP approach"):
+            return False
+
+        for index, (group_id, points) in enumerate(items):
+            if not self.track_group(group_id, points):
+                return False
+            if index < len(items)-1:
+                next_id, next_points = items[index+1]
+                if not self.move_to_pose(
+                    next_points[0], f"MoveGroup transition {group_id} -> {next_id}"):
+                    return False
+                if not self.verify_pose(next_points[0], f"Group {next_id} start"):
+                    return False
+
+        self.publish_twist()
+        self.get_logger().info("All CSV groups tracked successfully.")
+        return True
+
+
+def main():
+    rclpy.init()
+    node = OpenArmXCSVServo()
+    try:
+        ok = node.run()
+        if not ok:
+            raise RuntimeError("CSV Servo path execution failed")
+    except KeyboardInterrupt:
+        node.publish_twist()
+    except Exception as exc:
+        node.get_logger().error(f"Fatal error: {exc}")
+        node.publish_twist()
+        raise
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
