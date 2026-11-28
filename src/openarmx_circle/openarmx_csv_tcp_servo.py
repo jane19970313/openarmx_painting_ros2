@@ -210,6 +210,9 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
             speed += clamp(target_speed-speed,
                            -self.path_accel*dt, self.path_accel*dt)
             s = min(total_length, s + speed*dt)
+            if total_length-s <= self.endpoint_tol*0.25:
+                s = total_length
+                speed = 0.0
 
             desired_p, desired_q, tangent = self.sample_path(samples, s)
             error = vsub(desired_p, actual_p)
