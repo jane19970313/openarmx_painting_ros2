@@ -4,11 +4,14 @@
 Keeps openarmx_csv_tcp_path.py untouched. MoveGroup is reused only for
 approach and inter-group travel; each painting group is tracked with MoveIt Servo.
 """
+import csv
 import math
+import os
 import time
+from collections import OrderedDict
 
 import rclpy
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import Pose, TwistStamped
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
@@ -126,6 +129,49 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
             reliability=ReliabilityPolicy.RELIABLE)
         self.twist_pub = self.create_publisher(TwistStamped, topic, qos)
         self._last_log = 0.0
+
+    def load_csv_groups(self, filename):
+        """Load geometry only. The CSV 't' column is deliberately not read."""
+        if not os.path.isfile(filename):
+            raise FileNotFoundError(f"CSV file not found: {filename}")
+        required = ("x", "y", "z", "qx", "qy", "qz", "qw", "group_id")
+        groups = OrderedDict()
+        with open(filename, "r", newline="", encoding="utf-8-sig") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames is None:
+                raise ValueError("CSV file has no header")
+            missing = [key for key in required if key not in reader.fieldnames]
+            if missing:
+                raise ValueError("Missing CSV columns: " + ", ".join(missing))
+            for row_number, row in enumerate(reader, start=2):
+                group_id = (row.get("group_id") or "").strip()
+                if not group_id:
+                    raise ValueError(f"Empty group_id at CSV row {row_number}")
+                values = {
+                    key: self.parse_finite_float(
+                        (row.get(key) or "").strip(), key, row_number)
+                    for key in ("x", "y", "z", "qx", "qy", "qz", "qw")
+                }
+                q = self.normalize_quaternion(
+                    (values["qx"], values["qy"], values["qz"], values["qw"]))
+                pose = Pose()
+                pose.position.x, pose.position.y, pose.position.z = (
+                    values["x"], values["y"], values["z"])
+                pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = q
+                groups.setdefault(group_id, []).append(pose)
+
+        if not groups:
+            raise ValueError("CSV contains no waypoints")
+        for group_id, points in groups.items():
+            if len(points) < 2:
+                raise ValueError(f"Group {group_id} needs at least 2 points")
+            for i in range(1, len(points)):
+                distance = norm(vsub(xyz(points[i]), xyz(points[i-1])))
+                if distance > self.max_csv_jump:
+                    raise ValueError(
+                        f"Large waypoint jump in group {group_id}: "
+                        f"point {i-1}->{i}, {distance:.4f} m")
+        return groups, []
 
     def current_pose_now(self):
         tf = self.tf_buffer.lookup_transform(
