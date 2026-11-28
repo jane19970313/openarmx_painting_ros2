@@ -21,7 +21,7 @@ def generate_launch_description():
         "move_group_name": "left_arm",
         "planning_frame": "world",
         "ee_frame_name": "openarmx_left_hand_tcp",
-        "robot_link_command_frame": "world",
+        "robot_link_command_frame": "openarmx_left_link0",
         "command_in_type": "speed_units",
         "cartesian_command_in_topic": "~/delta_twist_cmds",
         "joint_command_in_topic": "~/delta_joint_cmds",
