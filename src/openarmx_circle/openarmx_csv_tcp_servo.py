@@ -216,7 +216,12 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
             # Only cross-track correction is added: it does not alter path progress.
             along_error = dot(error, tangent)
             cross_error = vsub(error, vmul(tangent, along_error))
-            correction = vmul(cross_error, self.kp)
+            # At the endpoint, allow along-track correction too so residual
+            # stopping error can converge instead of timing out beside the target.
+            if s >= total_length-1e-5:
+                correction = vmul(error, self.kp)
+            else:
+                correction = vmul(cross_error, self.kp)
             cn = norm(correction)
             if cn > self.max_correction:
                 correction = vmul(correction, self.max_correction/cn)
