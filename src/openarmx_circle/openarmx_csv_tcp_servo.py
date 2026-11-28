@@ -12,6 +12,7 @@ from collections import OrderedDict
 
 import rclpy
 from geometry_msgs.msg import Pose, TwistStamped
+from moveit_msgs.srv import ServoCommandType
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
@@ -128,6 +129,10 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
             history=HistoryPolicy.KEEP_LAST, depth=1,
             reliability=ReliabilityPolicy.RELIABLE)
         self.twist_pub = self.create_publisher(TwistStamped, topic, qos)
+        # Jazzy Servo starts with CommandType::UNSET. Explicitly select TWIST
+        # through Servo's switch_command_type service before publishing commands.
+        self.command_type_client = self.create_client(
+            ServoCommandType, "/servo_node/switch_command_type")
         self._last_log = 0.0
 
     def load_csv_groups(self, filename):
@@ -314,6 +319,26 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
         self.get_logger().info("Starting CSV TCP path with MoveIt Servo tracking")
         if self.path_speed <= 0.0:
             raise ValueError("path_speed must be > 0")
+        self.get_logger().info("Waiting for MoveIt Servo command-type service...")
+        service_wait_until = time.monotonic() + 20.0
+        while rclpy.ok() and not self.command_type_client.wait_for_service(timeout_sec=0.2):
+            if time.monotonic() >= service_wait_until:
+                self.get_logger().error(
+                    "MoveIt Servo service /servo_node/switch_command_type is unavailable. "
+                    "Check that servo_left.launch.py is running and the node name is servo_node.")
+                return False
+            rclpy.spin_once(self, timeout_sec=0.0)
+
+        request = ServoCommandType.Request()
+        request.command_type = 1  # moveit_servo::CommandType::TWIST
+        future = self.command_type_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        if not future.done() or future.result() is None or not future.result().success:
+            self.get_logger().error(
+                "MoveIt Servo rejected TWIST command mode; refusing to publish path commands.")
+            return False
+        self.get_logger().info("MoveIt Servo command type set to TWIST.")
+
         self.get_logger().info("Waiting for MoveIt Servo command subscriber...")
         wait_until = time.monotonic() + 15.0
         while rclpy.ok() and self.twist_pub.get_subscription_count() == 0:
