@@ -268,6 +268,15 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
         self.get_logger().info("Starting CSV TCP path with MoveIt Servo tracking")
         if self.path_speed <= 0.0:
             raise ValueError("path_speed must be > 0")
+        self.get_logger().info("Waiting for MoveIt Servo command subscriber...")
+        wait_until = time.monotonic() + 15.0
+        while rclpy.ok() and self.twist_pub.get_subscription_count() == 0:
+            if time.monotonic() >= wait_until:
+                self.get_logger().error(
+                    "No Servo subscriber on the configured Twist topic. "
+                    "Start servo_left.launch.py first.")
+                return False
+            rclpy.spin_once(self, timeout_sec=0.1)
         initial_pose = self.get_current_tcp_pose()
         if initial_pose is None:
             self.get_logger().error("Cannot read initial TCP pose")
