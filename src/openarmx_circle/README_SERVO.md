@@ -60,6 +60,10 @@ python3 openarmx_csv_tcp_servo.py --ros-args \
 - `control_rate`: path tracker command rate [Hz]; default 100.
 - `position_gain`: cross-track correction gain [1/s].
 - `orientation_gain`: orientation correction gain [1/s].
+- `joint_limit_soft_margin`: start softening orientation tracking when joint 2 or 4 is within this distance of a limit [rad].
+- `joint_limit_hard_margin`: minimum orientation scale is used inside this distance [rad].
+- `orientation_relax_min_scale`: minimum orientation correction scale in the fallback.
+- `max_orientation_deviation_deg`: stop the path if orientation drifts farther from the CSV target than this bound.
 - `endpoint_tolerance`: final TCP position tolerance [m].
 
 ## Important first-run precautions
