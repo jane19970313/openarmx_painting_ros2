@@ -12,6 +12,7 @@ from collections import OrderedDict
 
 import rclpy
 from geometry_msgs.msg import Pose, TwistStamped
+from sensor_msgs.msg import JointState
 from moveit_msgs.srv import ServoCommandType
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -108,6 +109,10 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
         self.declare_parameter("control_rate", 100.0)        # Hz
         self.declare_parameter("position_gain", 2.0)         # 1/s
         self.declare_parameter("orientation_gain", 2.0)      # 1/s
+        self.declare_parameter("joint_limit_soft_margin", 0.25)  # rad
+        self.declare_parameter("joint_limit_hard_margin", 0.08)  # rad
+        self.declare_parameter("orientation_relax_min_scale", 0.15)
+        self.declare_parameter("max_orientation_deviation_deg", 8.0)
         self.declare_parameter("max_correction_speed", 0.020)
         self.declare_parameter("max_angular_speed", 0.50)    # rad/s
         self.declare_parameter("path_acceleration", 0.03)     # m/s^2
@@ -118,6 +123,16 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
         self.period = 1.0 / float(self.get_parameter("control_rate").value)
         self.kp = float(self.get_parameter("position_gain").value)
         self.kr = float(self.get_parameter("orientation_gain").value)
+        self.joint_soft_margin = float(self.get_parameter("joint_limit_soft_margin").value)
+        self.joint_hard_margin = float(self.get_parameter("joint_limit_hard_margin").value)
+        self.orientation_relax_min = float(self.get_parameter("orientation_relax_min_scale").value)
+        self.max_orientation_deviation = math.radians(
+            float(self.get_parameter("max_orientation_deviation_deg").value))
+        if not (0.0 < self.joint_hard_margin < self.joint_soft_margin):
+            raise ValueError("joint_limit margins must satisfy 0 < hard < soft")
+        self._joint_positions = {}
+        self._joint_state_sub = self.create_subscription(
+            JointState, "/joint_states", self._joint_state_callback, 10)
         self.max_correction = float(self.get_parameter("max_correction_speed").value)
         self.max_angular = float(self.get_parameter("max_angular_speed").value)
         self.path_accel = float(self.get_parameter("path_acceleration").value)
@@ -177,6 +192,34 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
                         f"Large waypoint jump in group {group_id}: "
                         f"point {i-1}->{i}, {distance:.4f} m")
         return groups, []
+
+    def _joint_state_callback(self, msg):
+        self._joint_positions = dict(zip(msg.name, msg.position))
+
+    def joint_limit_orientation_scale(self):
+        """Soften orientation tracking near the known left-arm joint limits.
+
+        TCP translation remains the primary task. Orientation is preserved
+        whenever joint clearance permits, then softened as a bounded fallback.
+        """
+        limits = {
+            "openarmx_left_joint2": (-3.2707963268, 0.1292036732),
+            "openarmx_left_joint4": (0.0, 1.8),
+        }
+        margins = []
+        for name, (lower, upper) in limits.items():
+            value = self._joint_positions.get(name)
+            if value is None:
+                return 1.0
+            margins.append(min(value - lower, upper - value))
+        clearance = min(margins)
+        if clearance >= self.joint_soft_margin:
+            return 1.0
+        if clearance <= self.joint_hard_margin:
+            return self.orientation_relax_min
+        u = ((clearance - self.joint_hard_margin) /
+             (self.joint_soft_margin - self.joint_hard_margin))
+        return self.orientation_relax_min + u * (1.0 - self.orientation_relax_min)
 
     def current_pose_now(self):
         tf = self.tf_buffer.lookup_transform(
@@ -282,7 +325,17 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
             linear = vadd(vmul(tangent, speed), correction)
 
             rot_error = quaternion_error_vector(quat(actual), desired_q)
-            angular = vmul(rot_error, self.kr)
+            orientation_scale = self.joint_limit_orientation_scale()
+            angular = vmul(rot_error, self.kr * orientation_scale)
+            # Never silently sacrifice the TCP attitude: stop if the bounded
+            # joint-limit fallback would exceed the configured orientation band.
+            if norm(rot_error) > self.max_orientation_deviation:
+                self.publish_twist()
+                self.get_logger().error(
+                    "[SERVO] Orientation deviation exceeded "
+                    f"{math.degrees(self.max_orientation_deviation):.1f} deg; "
+                    "stopping rather than drifting farther from the CSV pose.")
+                return False
             an = norm(angular)
             if an > self.max_angular:
                 angular = vmul(angular, self.max_angular/an)
@@ -304,7 +357,8 @@ class OpenArmXCSVServo(OpenArmXCSVCircle):
                 self._last_log = now
                 self.get_logger().info(
                     f"[SERVO] {group_id}: s={s:.3f}/{total_length:.3f} m, "
-                    f"speed={speed:.4f} m/s, cross_track={norm(cross_error)*1000:.2f} mm")
+                    f"speed={speed:.4f} m/s, cross_track={norm(cross_error)*1000:.2f} mm, "
+                    f"orientation_scale={orientation_scale:.2f}")
 
             if time.monotonic()-started > max(60.0, total_length/max(self.path_speed, 1e-4)*5.0):
                 self.publish_twist()
