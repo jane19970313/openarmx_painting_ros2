@@ -572,6 +572,10 @@ class OpenArmXCSVCircle(Node):
             raise RuntimeError(f"Stale MoveIt Servo status: {age:.3f}s")
         code = int(self.servo_status)
         label = SERVO_STATUS_LABELS.get(code, f"UNKNOWN({code})")
+        if code not in SERVO_STATUS_LABELS:
+            raise RuntimeError(
+                f"Unknown MoveIt Servo status code {code}; refusing to continue"
+            )
         if code in SERVO_HALT_STATUS_CODES:
             raise RuntimeError(
                 f"MoveIt Servo entered halt/error state {label}: "
@@ -1460,9 +1464,14 @@ class OpenArmXCSVCircle(Node):
         goal.trajectory = trajectory
         future = self.execute_client.send_goal_async(goal)
         start = time.monotonic()
+        goal_response_timed_out = False
         while rclpy.ok() and not future.done():
-            if time.monotonic() - start > 10.0:
-                raise RuntimeError("Timeout waiting for ExecuteTrajectory goal response")
+            if time.monotonic() - start > 10.0 and not goal_response_timed_out:
+                goal_response_timed_out = True
+                self.get_logger().error(
+                    "Timed out waiting for ExecuteTrajectory goal response; "
+                    "continuing to wait so an accepted goal can be canceled safely"
+                )
             rclpy.spin_once(self, timeout_sec=0.02)
             self._sample_actual_pose_nonblocking()
         if not future.done():
@@ -1481,12 +1490,28 @@ class OpenArmXCSVCircle(Node):
         execution_timed_out = False
         try:
             while rclpy.ok() and not result_future.done():
-                should_cancel = self.stop_requested or (
-                    not cancel_requested and time.monotonic() - result_start > 120.0
+                should_cancel = (
+                    self.stop_requested
+                    or goal_response_timed_out
+                    or (
+                        not cancel_requested
+                        and time.monotonic() - result_start > 120.0
+                    )
                 )
                 if should_cancel and not cancel_requested:
-                    execution_timed_out = not self.stop_requested
-                    reason = "STOP & HOLD" if self.stop_requested else "execution timeout"
+                    execution_timed_out = (
+                        goal_response_timed_out
+                        or (
+                            not self.stop_requested
+                            and time.monotonic() - result_start > 120.0
+                        )
+                    )
+                    if self.stop_requested:
+                        reason = "STOP & HOLD"
+                    elif goal_response_timed_out:
+                        reason = "goal response timeout"
+                    else:
+                        reason = "execution timeout"
                     self.get_logger().error(
                         f"{reason}: requesting cancellation of active MoveIt trajectory"
                     )
