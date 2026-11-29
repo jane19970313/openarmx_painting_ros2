@@ -1472,30 +1472,67 @@ class OpenArmXCSVCircle(Node):
         return candidates
 
     def _make_ik_seed_candidates(self, start_positions):
-        """Create distinct RobotState seeds using V10-config joint offsets."""
+        """Create combined redundant-joint seeds in V10-config coordinates.
+
+        Vary all configured candidate joints together. Independent one-joint
+        perturbations can miss a valid IK branch when multiple redundant joints
+        must move simultaneously to satisfy their safe bands.
+        """
         candidates = [("SEED-START", dict(start_positions))]
-        seen = []
+        candidate_values = {}
+
         for joint_name in self.ik_candidate_joints:
             current = self.joint_position_to_config(
                 joint_name, start_positions[joint_name]
             )
             _, _, safe_low, safe_high = self.effective_joint_bounds(joint_name)
-            reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
-                joint_name, (1.0, 0.0)
-            )
+            values = []
             for delta in self.ik_candidate_offsets_rad:
                 target = clamp(current + delta, safe_low, safe_high)
-                if abs(target - current) < 1e-4 or any(
-                    name == joint_name and abs(value - target) < 1e-4
-                    for name, value in seen
-                ):
-                    continue
-                seen.append((joint_name, target))
-                seed = dict(start_positions)
+                if not any(abs(target - value) < 1e-4 for value in values):
+                    values.append(target)
+            if not values:
+                raise RuntimeError(
+                    f"No IK seed values generated for {joint_name}"
+                )
+            candidate_values[joint_name] = values
+
+        # Deterministic Cartesian product without an additional dependency.
+        combinations = [{}]
+        for joint_name in self.ik_candidate_joints:
+            expanded = []
+            for partial in combinations:
+                for value in candidate_values[joint_name]:
+                    item = dict(partial)
+                    item[joint_name] = value
+                    expanded.append(item)
+            combinations = expanded
+
+        seen = set()
+        for values in combinations:
+            seed = dict(start_positions)
+            labels = []
+            for joint_name, target in values.items():
+                reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
+                    joint_name, (1.0, 0.0)
+                )
                 seed[joint_name] = reflect * target + offset
-                candidates.append((
-                    f"SEED-{joint_name}={target:.3f}(config)", seed
-                ))
+                labels.append(f"{joint_name}={target:.3f}")
+            signature = tuple(
+                round(float(seed[name]), 6) for name in self.joint_names
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            candidates.append((
+                "SEED-COMBINED-" + ",".join(labels), seed
+            ))
+
+        self.get_logger().info(
+            "Generated combined IK seeds: "
+            f"{len(candidates)} total "
+            f"(including start; candidate joints={self.ik_candidate_joints})"
+        )
         return candidates
 
     def _robot_state_from_joint_positions(self, positions):
