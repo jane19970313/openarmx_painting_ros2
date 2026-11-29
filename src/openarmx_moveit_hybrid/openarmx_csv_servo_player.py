@@ -48,7 +48,7 @@ from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from moveit_msgs.msg import ServoStatus, Constraints, JointConstraint, RobotState
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -412,14 +412,9 @@ class OpenArmXCSVCircle(Node):
             "/compute_ik"
         )
 
-        self.start_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/start_servo"
-        )
-
-        self.stop_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/stop_servo"
+        self.pause_servo_client = self.create_client(
+            SetBool,
+            "/servo_node/pause_servo"
         )
 
         self.config_reload_service = self.create_service(
@@ -1824,123 +1819,130 @@ class OpenArmXCSVCircle(Node):
         if not self.execute_enabled:
             self.get_logger().warning("DRY RUN: MoveIt execution skipped")
             return
-        if not self.execute_client.wait_for_server(timeout_sec=10.0):
-            raise RuntimeError("/execute_trajectory unavailable")
-        if self.stop_requested:
-            raise StopRequested("Stop requested before MoveIt trajectory submission")
 
-        goal = ExecuteTrajectory.Goal()
-        goal.trajectory = trajectory
-        future = self.execute_client.send_goal_async(goal)
-        start = time.monotonic()
-        goal_response_timed_out = False
-        while rclpy.ok() and not future.done():
-            if time.monotonic() - start > 10.0 and not goal_response_timed_out:
-                goal_response_timed_out = True
-                self.get_logger().error(
-                    "Timed out waiting for ExecuteTrajectory goal response; "
-                    "continuing to wait so an accepted goal can be canceled safely"
-                )
-            rclpy.spin_once(self, timeout_sec=0.02)
-            self._sample_actual_pose_nonblocking()
-        if not future.done():
-            raise RuntimeError("ROS shutdown while waiting for ExecuteTrajectory goal response")
-
-        goal_handle = future.result()
-        if goal_handle is None or not goal_handle.accepted:
-            if self.stop_requested:
-                raise StopRequested("Stop requested before MoveIt accepted the trajectory")
-            raise RuntimeError("MoveIt rejected trajectory")
-
-        self.active_execute_goal = goal_handle
-        result_future = goal_handle.get_result_async()
-        result_start = time.monotonic()
-        cancel_requested = False
-        execution_timed_out = False
+        # Pause Servo while MoveIt owns the trajectory controller.
+        self.set_servo_paused(True)
         try:
-            while rclpy.ok() and not result_future.done():
-                should_cancel = (
-                    self.stop_requested
-                    or goal_response_timed_out
-                    or (
-                        not cancel_requested
-                        and time.monotonic() - result_start > 120.0
+            if not self.execute_client.wait_for_server(timeout_sec=10.0):
+                raise RuntimeError("/execute_trajectory unavailable")
+            if self.stop_requested:
+                raise StopRequested("Stop requested before MoveIt trajectory submission")
+    
+            goal = ExecuteTrajectory.Goal()
+            goal.trajectory = trajectory
+            future = self.execute_client.send_goal_async(goal)
+            start = time.monotonic()
+            goal_response_timed_out = False
+            while rclpy.ok() and not future.done():
+                if time.monotonic() - start > 10.0 and not goal_response_timed_out:
+                    goal_response_timed_out = True
+                    self.get_logger().error(
+                        "Timed out waiting for ExecuteTrajectory goal response; "
+                        "continuing to wait so an accepted goal can be canceled safely"
                     )
-                )
-                if should_cancel and not cancel_requested:
-                    execution_timed_out = (
-                        goal_response_timed_out
+                rclpy.spin_once(self, timeout_sec=0.02)
+                self._sample_actual_pose_nonblocking()
+            if not future.done():
+                raise RuntimeError("ROS shutdown while waiting for ExecuteTrajectory goal response")
+    
+            goal_handle = future.result()
+            if goal_handle is None or not goal_handle.accepted:
+                if self.stop_requested:
+                    raise StopRequested("Stop requested before MoveIt accepted the trajectory")
+                raise RuntimeError("MoveIt rejected trajectory")
+    
+            self.active_execute_goal = goal_handle
+            result_future = goal_handle.get_result_async()
+            result_start = time.monotonic()
+            cancel_requested = False
+            execution_timed_out = False
+            try:
+                while rclpy.ok() and not result_future.done():
+                    should_cancel = (
+                        self.stop_requested
+                        or goal_response_timed_out
                         or (
-                            not self.stop_requested
+                            not cancel_requested
                             and time.monotonic() - result_start > 120.0
                         )
                     )
-                    if self.stop_requested:
-                        reason = "STOP & HOLD"
-                    elif goal_response_timed_out:
-                        reason = "goal response timeout"
-                    else:
-                        reason = "execution timeout"
-                    self.get_logger().error(
-                        f"{reason}: requesting cancellation of active MoveIt trajectory"
-                    )
-                    cancel_future = goal_handle.cancel_goal_async()
-                    cancel_start = time.monotonic()
-                    while rclpy.ok() and not cancel_future.done():
-                        if time.monotonic() - cancel_start > 5.0:
-                            break
-                        rclpy.spin_once(self, timeout_sec=0.02)
-                        self._sample_actual_pose_nonblocking()
-                    if cancel_future.done():
-                        cancel_response = cancel_future.result()
-                        if cancel_response and cancel_response.goals_canceling:
-                            cancel_requested = True
-                            self.get_logger().warning(
-                                "MoveIt acknowledged cancellation; waiting for terminal action result"
+                    if should_cancel and not cancel_requested:
+                        execution_timed_out = (
+                            goal_response_timed_out
+                            or (
+                                not self.stop_requested
+                                and time.monotonic() - result_start > 120.0
                             )
+                        )
+                        if self.stop_requested:
+                            reason = "STOP & HOLD"
+                        elif goal_response_timed_out:
+                            reason = "goal response timeout"
                         else:
-                            self.get_logger().error("MoveIt did not acknowledge cancellation; retrying")
-                    else:
-                        self.get_logger().error("Cancellation response timed out; retrying")
-                    if not cancel_requested:
-                        self.spin_wait(0.2)
-                        continue
-
-                # After cancellation acknowledgement, wait for terminal action result.
-                # Never advance or return while the controller may still be executing.
-                rclpy.spin_once(self, timeout_sec=0.02)
-                self._sample_actual_pose_nonblocking()
-
-            if not result_future.done():
-                raise RuntimeError("ROS shutdown while waiting for MoveIt execution result")
-            wrapped_result = result_future.result()
-        finally:
-            self.active_execute_goal = None
-
-        if self.stop_requested:
-            try:
-                stopped_pose = self.get_tcp_pose(timeout=2.0)
-                self.get_logger().warning(
-                    "STOP & HOLD final TCP pose: "
-                    f"x={stopped_pose[0]:.6f}, y={stopped_pose[1]:.6f}, "
-                    f"z={stopped_pose[2]:.6f}"
+                            reason = "execution timeout"
+                        self.get_logger().error(
+                            f"{reason}: requesting cancellation of active MoveIt trajectory"
+                        )
+                        cancel_future = goal_handle.cancel_goal_async()
+                        cancel_start = time.monotonic()
+                        while rclpy.ok() and not cancel_future.done():
+                            if time.monotonic() - cancel_start > 5.0:
+                                break
+                            rclpy.spin_once(self, timeout_sec=0.02)
+                            self._sample_actual_pose_nonblocking()
+                        if cancel_future.done():
+                            cancel_response = cancel_future.result()
+                            if cancel_response and cancel_response.goals_canceling:
+                                cancel_requested = True
+                                self.get_logger().warning(
+                                    "MoveIt acknowledged cancellation; waiting for terminal action result"
+                                )
+                            else:
+                                self.get_logger().error("MoveIt did not acknowledge cancellation; retrying")
+                        else:
+                            self.get_logger().error("Cancellation response timed out; retrying")
+                        if not cancel_requested:
+                            self.spin_wait(0.2)
+                            continue
+    
+                    # After cancellation acknowledgement, wait for terminal action result.
+                    # Never advance or return while the controller may still be executing.
+                    rclpy.spin_once(self, timeout_sec=0.02)
+                    self._sample_actual_pose_nonblocking()
+    
+                if not result_future.done():
+                    raise RuntimeError("ROS shutdown while waiting for MoveIt execution result")
+                wrapped_result = result_future.result()
+            finally:
+                self.active_execute_goal = None
+    
+            if self.stop_requested:
+                try:
+                    stopped_pose = self.get_tcp_pose(timeout=2.0)
+                    self.get_logger().warning(
+                        "STOP & HOLD final TCP pose: "
+                        f"x={stopped_pose[0]:.6f}, y={stopped_pose[1]:.6f}, "
+                        f"z={stopped_pose[2]:.6f}"
+                    )
+                except Exception as exc:
+                    self.get_logger().error(f"Could not read TCP pose after stop: {exc}")
+                raise StopRequested(
+                    "MoveIt cancellation reached a terminal action result; playback stopped"
                 )
-            except Exception as exc:
-                self.get_logger().error(f"Could not read TCP pose after stop: {exc}")
-            raise StopRequested(
-                "MoveIt cancellation reached a terminal action result; playback stopped"
-            )
-        if execution_timed_out:
-            raise RuntimeError(
-                "MoveIt execution exceeded 120 seconds; cancellation reached a "
-                "terminal action result and playback was aborted"
-            )
-        if wrapped_result is None:
-            raise RuntimeError("MoveIt returned no result")
-        error_code = wrapped_result.result.error_code.val
-        if error_code != 1:
-            raise RuntimeError(f"MoveIt execution error: {error_code}")
-        self.get_logger().info("MoveIt trajectory execution completed")
+            if execution_timed_out:
+                raise RuntimeError(
+                    "MoveIt execution exceeded 120 seconds; cancellation reached a "
+                    "terminal action result and playback was aborted"
+                )
+            if wrapped_result is None:
+                raise RuntimeError("MoveIt returned no result")
+            error_code = wrapped_result.result.error_code.val
+            if error_code != 1:
+                raise RuntimeError(f"MoveIt execution error: {error_code}")
+            self.get_logger().info("MoveIt trajectory execution completed")
+    
+        finally:
+            self.set_servo_paused(False)
 
     # ========================================================
     # Servo command frame conversion
@@ -1991,35 +1993,22 @@ class OpenArmXCSVCircle(Node):
     # Trigger services
     # ========================================================
 
-    def call_trigger(self, client, service_name, allow_stop=False):
-        if not client.wait_for_service(timeout_sec=10.0):
-            raise RuntimeError(
-                f"Service unavailable: {service_name}"
-            )
-
-        future = client.call_async(Trigger.Request())
-
+    def set_servo_paused(self, paused, allow_stop=False):
+        """Jazzy MoveIt Servo: SetBool true pauses; false resumes."""
+        service_name = "/servo_node/pause_servo"
+        if not self.pause_servo_client.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError(f"Service unavailable: {service_name}")
+        request = SetBool.Request()
+        request.data = bool(paused)
+        future = self.pause_servo_client.call_async(request)
         response = self.wait_future(
-            future,
-            5.0,
-            service_name,
-            check_stop=not allow_stop
+            future, 5.0, service_name, check_stop=not allow_stop
         )
-
-        if response is None:
-            raise RuntimeError(
-                f"No response from {service_name}"
-            )
-
-        if not response.success:
-            raise RuntimeError(
-                f"{service_name} failed: {response.message}"
-            )
-
-        self.get_logger().info(
-            f"{service_name}: {response.message}"
-        )
-
+        if response is None or not response.success:
+            message = "no response" if response is None else response.message
+            raise RuntimeError(f"{service_name} failed: {message}")
+        state = "PAUSED" if paused else "RESUMED"
+        self.get_logger().info(f"MoveIt Servo {state}: {response.message}")
         return response
 
     # ========================================================
@@ -2058,10 +2047,7 @@ class OpenArmXCSVCircle(Node):
 
         try:
             servo_start_request_time = time.monotonic()
-            self.call_trigger(
-                self.start_servo_client,
-                "/servo_node/start_servo"
-            )
+            self.set_servo_paused(False)
             status_deadline = time.monotonic() + 2.0
             while rclpy.ok():
                 received_at = self.servo_status_received_at
@@ -2179,11 +2165,7 @@ class OpenArmXCSVCircle(Node):
                 )
 
             try:
-                self.call_trigger(
-                    self.stop_servo_client,
-                    "/servo_node/stop_servo",
-                    allow_stop=True
-                )
+                self.set_servo_paused(True, allow_stop=True)
             except Exception as exc:
                 self.get_logger().error(
                     f"Servo stop failed: {exc}"
@@ -2304,8 +2286,7 @@ class OpenArmXCSVCircle(Node):
         """Fail before motion if any required MoveIt/Servo interface is absent."""
         checks = (
             (self.cartesian_client, "/compute_cartesian_path"),
-            (self.start_servo_client, "/servo_node/start_servo"),
-            (self.stop_servo_client, "/servo_node/stop_servo"),
+            (self.pause_servo_client, "/servo_node/pause_servo"),
         )
 
         for client, name in checks:
@@ -2525,11 +2506,7 @@ def main():
                 pass
 
             try:
-                node.call_trigger(
-                    node.stop_servo_client,
-                    "/servo_node/stop_servo",
-                    allow_stop=True
-                )
+                node.set_servo_paused(True, allow_stop=True)
             except Exception:
                 pass
 
