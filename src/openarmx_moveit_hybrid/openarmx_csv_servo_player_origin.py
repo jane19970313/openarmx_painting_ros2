@@ -260,8 +260,15 @@ class OpenArmXCSVCircle(Node):
         self.servo_path_angular_spacing = math.radians(
             float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "2.0"))
         )
-        if self.servo_path_spacing <= 0.0 or self.servo_path_angular_spacing <= 0.0:
-            raise ValueError("Servo path spacing settings must be > 0")
+        self.servo_path_speed = float(
+            os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.010")
+        )
+        if (
+            self.servo_path_spacing <= 0.0
+            or self.servo_path_angular_spacing <= 0.0
+            or self.servo_path_speed <= 0.0
+        ):
+            raise ValueError("Servo path spacing and path speed must be > 0")
 
         # Servo
         self.servo_rate = 100.0
@@ -1733,7 +1740,9 @@ class OpenArmXCSVCircle(Node):
         """
         path, cumulative = self.build_servo_path(waypoints)
         total_length = cumulative[-1]
-        path_speed = self.max_linear_speed
+        # Nominal painting feed speed is separate from the hard Servo cap.
+        # It is additionally limited by max_linear_speed.
+        path_speed = min(self.servo_path_speed, self.max_linear_speed)
 
         self.get_logger().info(
             f"Group {group_id}: {len(waypoints)} CSV points -> "
@@ -1805,13 +1814,45 @@ class OpenArmXCSVCircle(Node):
                     turn = math.acos(dot)
                     corner_scale = max(0.30, math.cos(0.5 * turn))
 
+                segment_metric = max(
+                    cumulative[index + 1] - cumulative[index], 1e-12
+                )
+                segment_a, segment_b = path[index], path[index + 1]
+                segment_distance = math.sqrt(sum(
+                    (segment_b[i] - segment_a[i]) ** 2 for i in range(3)
+                ))
+                segment_angle = self._orientation_distance(
+                    segment_a[3:7], segment_b[3:7]
+                )
+
+                # Convert the scalar path speed into linear/angular rates
+                # and respect both independent Cartesian speed limits.
+                linear_ratio = segment_distance / segment_metric
+                angular_ratio = segment_angle / segment_metric
                 desired_speed = path_speed * corner_scale
+                if linear_ratio > 1e-9:
+                    desired_speed = min(
+                        desired_speed, self.max_linear_speed / linear_ratio
+                    )
+                if angular_ratio > 1e-9:
+                    desired_speed = min(
+                        desired_speed, self.max_angular_speed / angular_ratio
+                    )
+
+                # If tracking error grows, slow path progression rather than
+                # letting the virtual target run away from the physical TCP.
+                if pe > 0.005:
+                    desired_speed *= clamp(0.005 / pe, 0.15, 1.0)
+                if pe > 0.030:
+                    desired_speed = 0.0
+
                 progress = min(total_length, progress + desired_speed * dt)
 
-                linear_ff = tuple(v * desired_speed for v in tangent)
+                linear_ff = tuple(
+                    v * desired_speed * linear_ratio for v in tangent
+                )
                 angular_ff = tuple(
-                    v * min(self.max_angular_speed, desired_speed / 0.05)
-                    for v in angular_tangent
+                    v * desired_speed * angular_ratio for v in angular_tangent
                 )
                 linear = self._limit_vector(tuple(
                     linear_ff[i] + self.servo_linear_gain * position_error[i]
@@ -2019,6 +2060,12 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info(f"TCP frame: {self.tcp_link}")
         self.get_logger().info(
             f"Command frame: {self.command_frame}"
+        )
+        self.get_logger().info(
+            f"Servo path: spacing={self.servo_path_spacing * 1000:.1f}mm, "
+            f"nominal speed={self.servo_path_speed * 1000:.1f}mm/s, "
+            f"hard linear limit={self.max_linear_speed * 1000:.1f}mm/s, "
+            f"angular limit={math.degrees(self.max_angular_speed):.1f}deg/s"
         )
         self.get_logger().info(
             f"MoveIt group: {self.group_name}"
