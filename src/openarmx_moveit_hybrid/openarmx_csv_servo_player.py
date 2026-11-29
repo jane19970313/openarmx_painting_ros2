@@ -1062,6 +1062,16 @@ class OpenArmXCSVCircle(Node):
                     joint_min[name] = min(joint_min[name], config_position)
                     joint_max[name] = max(joint_max[name], config_position)
 
+        # A segment that starts outside the margin must actually enter the safe
+        # band before it is accepted; merely moving monotonically is not enough.
+        for name in self.joint_names:
+            if not escaped_to_safe_band[name]:
+                _, _, safe_low, safe_high = self.effective_joint_bounds(name)
+                violations.append(
+                    f"{name}: Cartesian segment never entered safe range "
+                    f"[{safe_low:.5f}, {safe_high:.5f}]"
+                )
+
         self.get_logger().info("========== TRAJECTORY JOINT DIAGNOSTICS ==========")
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
