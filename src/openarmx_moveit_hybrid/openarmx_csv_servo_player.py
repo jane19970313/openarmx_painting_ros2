@@ -46,7 +46,8 @@ import tf2_ros
 
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Int8, String
+from std_msgs.msg import String
+from moveit_msgs.msg import ServoStatus
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
@@ -237,7 +238,8 @@ class OpenArmXCSVCircle(Node):
         # Robot configuration
         self.base_frame = "world"
         self.tcp_link = "openarmx_left_hand_tcp"
-        self.command_frame = "openarmx_body_link0"
+        # Match servo_left.launch.py robot_link_command_frame.
+        self.command_frame = "openarmx_left_link0"
         self.group_name = "left_arm"
 
         self.joint_names = [
@@ -318,6 +320,7 @@ class OpenArmXCSVCircle(Node):
         self.joint_state_received_at = None
 
         self.servo_status = None
+        self.servo_status_message = ""
         self.servo_status_received_at = None
 
         # RViz trajectory visualization (world frame)
@@ -346,7 +349,7 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.servo_status_sub = self.create_subscription(
-            Int8,
+            ServoStatus,
             "/servo_node/status",
             self.servo_status_callback,
             20
