@@ -47,7 +47,7 @@ import tf2_ros
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
-from moveit_msgs.msg import ServoStatus
+from moveit_msgs.msg import ServoStatus, Constraints, JointConstraint
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
@@ -72,7 +72,7 @@ SERVO_STATUS_LABELS = {
 SERVO_HALT_STATUS_CODES = {-1, 2, 5, 6}
 
 DEFAULT_PLAYER_CONFIG = {
-    "joint_limit_margin": 0.02,
+    "joint_limit_margin": 0.1,
     "limit_replan_attempts": 25,
     "position_tolerance": 0.005,
     "orientation_tolerance": 0.05235987755982989,
@@ -476,8 +476,7 @@ class OpenArmXCSVCircle(Node):
             low, high = float(bounds[0]), float(bounds[1])
             if not math.isfinite(low) or not math.isfinite(high) or low >= high:
                 raise ValueError(f"{name} has invalid bounds [{low}, {high}]")
-            lower_margin = 0.0 if abs(low) <= 1e-9 else margin
-            if lower_margin + margin >= high - low:
+            if 2.0 * margin >= high - low:
                 raise ValueError(f"joint_limit_margin is too large for {name}")
             normalized_limits[name] = [low, high]
         normalized["joint_limits"] = normalized_limits
@@ -541,8 +540,8 @@ class OpenArmXCSVCircle(Node):
     def effective_joint_bounds(self, joint_name):
         low, high = self.joint_limits[joint_name]
         margin = self.joint_limit_margin
-        # A physical lower endpoint of zero is also a valid home position.
-        safe_low = low if abs(low) <= 1e-9 else low + margin
+        # The margin applies to both physical endpoints, including a zero lower limit.
+        safe_low = low + margin
         safe_high = high - margin
         return low, high, safe_low, safe_high
 
@@ -977,6 +976,18 @@ class OpenArmXCSVCircle(Node):
         joint_max = {name: float("-inf") for name in self.joint_names}
         violations = []
 
+        # MoveIt Cartesian trajectories commonly include the measured start state
+        # as point 0. It is not a Cartesian path sample and may legitimately be
+        # outside the configured safety margin while still inside physical limits.
+        measured_start = self.check_joint_state()
+        first_is_measured_start = all(
+            abs(
+                float(trajectory.points[0].positions[name_to_index[name]])
+                - float(measured_start[name])
+            ) <= 1e-4
+            for name in self.joint_names
+        )
+
         for point_index, point in enumerate(trajectory.points):
             if len(point.positions) != len(names):
                 raise RuntimeError(f"Invalid joint count at point {point_index}")
@@ -989,8 +1000,34 @@ class OpenArmXCSVCircle(Node):
                 if not math.isfinite(urdf_position):
                     raise RuntimeError(f"Invalid position: {name}, point={point_index}")
                 config_position = self.joint_position_to_config(name, urdf_position)
-                joint_min[name] = min(joint_min[name], config_position)
-                joint_max[name] = max(joint_max[name], config_position)
+                low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+
+                # Physical limits are never waived, including at the start state.
+                if config_position < low - 1e-6 or config_position > high + 1e-6:
+                    violations.append(
+                        f"{name}: physical limit violation at point {point_index}: "
+                        f"{config_position:.5f} not in [{low:.5f}, {high:.5f}]"
+                    )
+                    continue
+
+                # Exempt only point 0, and only when it exactly represents the
+                # latest measured robot state. Every actual Cartesian sample is
+                # still checked against the full safety margin.
+                is_measured_start_point = point_index == 0 and first_is_measured_start
+                if not is_measured_start_point and (
+                    config_position < safe_low - 1e-6
+                    or config_position > safe_high + 1e-6
+                ):
+                    violations.append(
+                        f"{name}: Cartesian path sample {point_index}={config_position:.5f} "
+                        f"outside safe range [{safe_low:.5f}, {safe_high:.5f}]"
+                    )
+
+                # Track Cartesian samples only; do not include the measured
+                # initial state in min/max telemetry.
+                if not is_measured_start_point:
+                    joint_min[name] = min(joint_min[name], config_position)
+                    joint_max[name] = max(joint_max[name], config_position)
 
         self.get_logger().info("========== TRAJECTORY JOINT DIAGNOSTICS ==========")
         for name in self.joint_names:
@@ -1388,6 +1425,21 @@ class OpenArmXCSVCircle(Node):
                 request.max_step = self.cartesian_max_step
                 request.jump_threshold = 0.0
                 request.avoid_collisions = True
+
+                # Keep the 7-DOF arm available, but constrain joint 4 to its
+                # interior safety band during Cartesian IK. The other six joints
+                # remain free to share the motion. Joint 4 is not locked.
+                j4_low, j4_high, j4_safe_low, j4_safe_high = (
+                    self.effective_joint_bounds("openarmx_left_joint4")
+                )
+                j4_constraint = JointConstraint()
+                j4_constraint.joint_name = "openarmx_left_joint4"
+                j4_constraint.position = 0.5 * (j4_safe_low + j4_safe_high)
+                j4_constraint.tolerance_below = j4_constraint.position - j4_safe_low
+                j4_constraint.tolerance_above = j4_safe_high - j4_constraint.position
+                j4_constraint.weight = 1.0
+                request.path_constraints = Constraints()
+                request.path_constraints.joint_constraints = [j4_constraint]
 
                 if via_pose is None:
                     waypoint_poses = [target_pose]
