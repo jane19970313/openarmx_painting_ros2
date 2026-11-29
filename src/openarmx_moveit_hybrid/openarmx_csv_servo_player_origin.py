@@ -77,6 +77,30 @@ def quaternion_normalize(q):
     return tuple(v / norm for v in q)
 
 
+def quaternion_slerp(q0, q1, alpha):
+    """Shortest-arc quaternion spherical interpolation."""
+    q0 = quaternion_normalize(q0)
+    q1 = quaternion_normalize(q1)
+    dot = sum(a * b for a, b in zip(q0, q1))
+    if dot < 0.0:
+        q1 = tuple(-v for v in q1)
+        dot = -dot
+    dot = clamp(dot, -1.0, 1.0)
+    alpha = clamp(alpha, 0.0, 1.0)
+    if dot > 0.9995:
+        return quaternion_normalize(tuple(
+            q0[i] + alpha * (q1[i] - q0[i]) for i in range(4)
+        ))
+    theta0 = math.acos(dot)
+    sin_theta0 = math.sin(theta0)
+    theta = theta0 * alpha
+    a = math.sin(theta0 - theta) / sin_theta0
+    b = math.sin(theta) / sin_theta0
+    return quaternion_normalize(tuple(
+        a * q0[i] + b * q1[i] for i in range(4)
+    ))
+
+
 def quaternion_conjugate(q):
     return (-q[0], -q[1], -q[2], q[3])
 
@@ -228,18 +252,29 @@ class OpenArmXCSVCircle(Node):
         self.position_tolerance = 0.03
         self.orientation_tolerance = math.radians(2.0)
 
-        # Cartesian planning
-        self.cartesian_max_step = 0.0025
-        self.cartesian_min_fraction = 0.999
+        # CSV validation and within-group Servo path discretization.
         self.max_csv_jump = 0.50
+        self.servo_path_spacing = float(
+            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.002")
+        )
+        self.servo_path_angular_spacing = math.radians(
+            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "2.0"))
+        )
+        if self.servo_path_spacing <= 0.0 or self.servo_path_angular_spacing <= 0.0:
+            raise ValueError("Servo path spacing settings must be > 0")
 
         # Servo
         self.servo_rate = 100.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
         # Faster coarse correction; proportional control naturally slows near target.
-        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
-        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
+        # Hard TCP speed limits. The default linear limit is 15 mm/s.
+        self.max_linear_speed = float(
+            os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015")
+        )
+        self.max_angular_speed = float(
+            os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08")
+        )
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
         self.max_angular_acceleration = 0.8
@@ -1608,6 +1643,267 @@ class OpenArmXCSVCircle(Node):
                 )
 
     # ========================================================
+    # Continuous within-group MoveIt Servo path
+    # ========================================================
+
+    @staticmethod
+    def _orientation_distance(q0, q1):
+        dot = abs(sum(a * b for a, b in zip(
+            quaternion_normalize(q0), quaternion_normalize(q1)
+        )))
+        return 2.0 * math.acos(clamp(dot, -1.0, 1.0))
+
+    def build_servo_path(self, waypoints):
+        """
+        Densify CSV geometry without using CSV timestamps.
+        Translation is sampled by fixed arc-length spacing; orientation
+        changes are sampled by a maximum angular increment.
+        """
+        if not waypoints:
+            raise RuntimeError("Cannot build an empty Servo path")
+
+        path = [tuple(waypoints[0]["pose"])]
+        for wa, wb in zip(waypoints, waypoints[1:]):
+            a, b = wa["pose"], wb["pose"]
+            distance = math.sqrt(sum((b[i] - a[i]) ** 2 for i in range(3)))
+            angle = self._orientation_distance(a[3:7], b[3:7])
+            steps = max(
+                1,
+                int(math.ceil(distance / self.servo_path_spacing)),
+                int(math.ceil(angle / self.servo_path_angular_spacing))
+            )
+            for step in range(1, steps + 1):
+                alpha = step / float(steps)
+                position = tuple(
+                    a[i] + alpha * (b[i] - a[i]) for i in range(3)
+                )
+                orientation = quaternion_slerp(a[3:7], b[3:7], alpha)
+                path.append(position + orientation)
+
+        # Build translational arc length. For pure rotation, use a small
+        # equivalent path metric so orientation-only sections still progress.
+        cumulative = [0.0]
+        for a, b in zip(path, path[1:]):
+            distance = math.sqrt(sum((b[i] - a[i]) ** 2 for i in range(3)))
+            angle = self._orientation_distance(a[3:7], b[3:7])
+            metric = max(distance, angle * 0.05)
+            cumulative.append(cumulative[-1] + metric)
+
+        if cumulative[-1] < 1e-9:
+            raise RuntimeError("Servo path has no measurable motion")
+        return path, cumulative
+
+    def _sample_servo_path(self, path, cumulative, distance):
+        distance = clamp(distance, 0.0, cumulative[-1])
+        index = 0
+        while index < len(cumulative) - 2 and distance > cumulative[index + 1]:
+            index += 1
+
+        span = cumulative[index + 1] - cumulative[index]
+        alpha = 0.0 if span < 1e-12 else (
+            distance - cumulative[index]
+        ) / span
+        a, b = path[index], path[index + 1]
+
+        pose = tuple(
+            a[i] + alpha * (b[i] - a[i]) for i in range(3)
+        ) + quaternion_slerp(a[3:7], b[3:7], alpha)
+
+        # Tangent direction of the current discretized path segment.
+        delta = tuple(b[i] - a[i] for i in range(3))
+        norm = math.sqrt(sum(v * v for v in delta))
+        linear_direction = (
+            (0.0, 0.0, 0.0) if norm < 1e-9
+            else tuple(v / norm for v in delta)
+        )
+        angular_delta = quaternion_to_rotation_vector(
+            quaternion_error(b[3:7], a[3:7])
+        )
+        angular_norm = math.sqrt(sum(v * v for v in angular_delta))
+        angular_direction = (
+            (0.0, 0.0, 0.0) if angular_norm < 1e-9
+            else tuple(v / angular_norm for v in angular_delta)
+        )
+        return pose, linear_direction, angular_direction, index
+
+    def servo_track_group(self, group_id, waypoints):
+        """
+        Execute a complete group as a single continuous Servo session.
+        CSV timestamps are intentionally ignored.
+        """
+        path, cumulative = self.build_servo_path(waypoints)
+        total_length = cumulative[-1]
+        path_speed = self.max_linear_speed
+
+        self.get_logger().info(
+            f"Group {group_id}: {len(waypoints)} CSV points -> "
+            f"{len(path)} Servo samples; path metric={total_length:.3f}m; "
+            f"linear speed limit={path_speed * 1000:.1f}mm/s; "
+            f"spacing={self.servo_path_spacing * 1000:.1f}mm"
+        )
+
+        if not self.execute_enabled:
+            self.get_logger().info(
+                f"DRY RUN: Group {group_id} Servo path generated; motion skipped"
+            )
+            return
+
+        self.check_joint_state()
+        period = 1.0 / self.servo_rate
+        self.last_servo_linear = (0.0, 0.0, 0.0)
+        self.last_servo_angular = (0.0, 0.0, 0.0)
+        self.last_servo_command_time = None
+
+        try:
+            request_time = time.monotonic()
+            self.set_servo_paused(False)
+            deadline = time.monotonic() + 2.0
+            while rclpy.ok():
+                if (
+                    self.servo_status_received_at is not None
+                    and self.servo_status_received_at >= request_time
+                ):
+                    self.check_servo_status()
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("No fresh Servo status after resume")
+                self.spin_wait(0.01)
+
+            progress = 0.0
+            last_index = -1
+            previous_time = time.monotonic()
+            while rclpy.ok() and progress < total_length:
+                now = time.monotonic()
+                dt = clamp(now - previous_time, 0.001, 0.05)
+                previous_time = now
+
+                self.check_servo_status()
+                self.check_joint_state()
+
+                target, tangent, angular_tangent, index = (
+                    self._sample_servo_path(path, cumulative, progress)
+                )
+                if index != last_index:
+                    last_index = index
+
+                actual = self.get_tcp_pose()
+                pe, oe, position_error, rotation_error = pose_errors(
+                    target, actual
+                )
+                self.record_actual_pose(actual)
+
+                # Slow down near sharp corners. Straight segments retain the
+                # configured speed; corners receive a conservative cap.
+                corner_scale = 1.0
+                if 0 < index < len(path) - 2:
+                    _, incoming, _, _ = self._sample_servo_path(
+                        path, cumulative, cumulative[index] - 1e-8
+                    )
+                    dot = clamp(sum(
+                        incoming[i] * tangent[i] for i in range(3)
+                    ), -1.0, 1.0)
+                    turn = math.acos(dot)
+                    corner_scale = max(0.30, math.cos(0.5 * turn))
+
+                desired_speed = path_speed * corner_scale
+                progress = min(total_length, progress + desired_speed * dt)
+
+                linear_ff = tuple(v * desired_speed for v in tangent)
+                angular_ff = tuple(
+                    v * min(self.max_angular_speed, desired_speed / 0.05)
+                    for v in angular_tangent
+                )
+                linear = self._limit_vector(tuple(
+                    linear_ff[i] + self.servo_linear_gain * position_error[i]
+                    for i in range(3)
+                ), self.max_linear_speed)
+                angular = self._limit_vector(tuple(
+                    angular_ff[i] + self.servo_angular_gain * rotation_error[i]
+                    for i in range(3)
+                ), self.max_angular_speed)
+
+                linear = self._slew_vector(
+                    linear, self.last_servo_linear,
+                    self.max_linear_acceleration * dt
+                )
+                angular = self._slew_vector(
+                    angular, self.last_servo_angular,
+                    self.max_angular_acceleration * dt
+                )
+                self.last_servo_linear = linear
+                self.last_servo_angular = angular
+                self.last_servo_command_time = now
+                self.publish_servo_velocity(linear, angular)
+                self.spin_wait(period)
+
+            # Final pose hold uses feedback only, without replanning.
+            final_target = path[-1]
+            settle_start = time.monotonic()
+            while rclpy.ok():
+                self.check_servo_status()
+                self.check_joint_state()
+                actual = self.get_tcp_pose()
+                pe, oe, position_error, rotation_error = pose_errors(
+                    final_target, actual
+                )
+                self.record_actual_pose(actual)
+                if (
+                    pe <= self.position_tolerance
+                    and oe <= self.orientation_tolerance
+                ):
+                    self.get_logger().info(
+                        f"Group {group_id} Servo finished: "
+                        f"{pe * 1000:.2f}mm, {math.degrees(oe):.2f}deg"
+                    )
+                    break
+                if time.monotonic() - settle_start > self.max_correction_time:
+                    raise RuntimeError(
+                        f"Group {group_id} final Servo settling timeout: "
+                        f"{pe * 1000:.2f}mm, {math.degrees(oe):.2f}deg"
+                    )
+
+                dt = period
+                linear = self._limit_vector(tuple(
+                    self.servo_linear_gain * v for v in position_error
+                ), self.max_linear_speed)
+                angular = self._limit_vector(tuple(
+                    self.servo_angular_gain * v for v in rotation_error
+                ), self.max_angular_speed)
+                linear = self._slew_vector(
+                    linear, self.last_servo_linear,
+                    self.max_linear_acceleration * dt
+                )
+                angular = self._slew_vector(
+                    angular, self.last_servo_angular,
+                    self.max_angular_acceleration * dt
+                )
+                self.last_servo_linear = linear
+                self.last_servo_angular = angular
+                self.publish_servo_velocity(linear, angular)
+                self.spin_wait(period)
+
+        finally:
+            self.last_servo_linear = (0.0, 0.0, 0.0)
+            self.last_servo_angular = (0.0, 0.0, 0.0)
+            self.last_servo_command_time = None
+            try:
+                self.publish_zero_velocity()
+            finally:
+                self.set_servo_paused(True)
+
+    def process_group_start(self, waypoint, group_id):
+        """Move to a group's first pose using collision-checked MoveIt."""
+        target = waypoint["pose"]
+        trajectory = self.plan_moveit_pose(target)
+        self.execute_moveit_trajectory(trajectory)
+        if not self.execute_enabled:
+            return
+        if not self.servo_correct(target):
+            raise RuntimeError(
+                f"Could not settle at group {group_id} start pose"
+            )
+
+    # ========================================================
     # Waypoint processing
     # ========================================================
 
@@ -1688,7 +1984,6 @@ class OpenArmXCSVCircle(Node):
     def preflight_execution_interfaces(self):
         """Fail before motion if any required MoveIt/Servo interface is absent."""
         checks = (
-            (self.cartesian_client, "/compute_cartesian_path"),
             (self.pause_servo_client, "/servo_node/pause_servo"),
         )
 
@@ -1707,7 +2002,7 @@ class OpenArmXCSVCircle(Node):
         self.get_command_frame_orientation()
 
         self.get_logger().info(
-            "Execution preflight passed: MoveIt, Servo services, action server and command-frame TF"
+            "Execution preflight passed: MoveIt group transitions, Servo and command-frame TF"
         )
 
     # ========================================================
@@ -1803,24 +2098,18 @@ class OpenArmXCSVCircle(Node):
                 f"========== GROUP {group_id} =========="
             )
 
-            for index, waypoint in enumerate(
-                waypoints,
-                start=1
-            ):
-                # First point of each group is a planned transfer:
-                # initial pose -> group 1, and previous group -> next group.
-                self.process_waypoint(
-                    waypoint,
-                    group_id,
-                    index,
-                    use_moveit_pose_planning=(index == 1)
-                )
+            # MoveIt plans only the transition into each group.
+            self.process_group_start(waypoints[0], group_id)
+            completed += 1
+            self.get_logger().info(f"Progress: {completed}/{total}")
 
-                completed += 1
-
-                self.get_logger().info(
-                    f"Progress: {completed}/{total}"
-                )
+            # Every segment after the group start is continuously tracked
+            # by MoveIt Servo; no Cartesian planning occurs inside a group.
+            self.servo_track_group(group_id, waypoints)
+            completed += max(0, len(waypoints) - 1)
+            self.get_logger().info(
+                f"Group {group_id} completed: {completed}/{total}"
+            )
 
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
