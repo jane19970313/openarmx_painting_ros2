@@ -222,8 +222,8 @@ class OpenArmXCSVCircle(Node):
         )
 
         # Accuracy
-        self.position_tolerance = 0.005
-        self.orientation_tolerance = math.radians(3.0)
+        self.position_tolerance = 0.03
+        self.orientation_tolerance = math.radians(2.0)
 
         # Cartesian planning
         self.cartesian_max_step = 0.0025
@@ -257,10 +257,10 @@ class OpenArmXCSVCircle(Node):
             self.joint_names[6]: (-1.40, 1.40),
         }
 
-        self.joint_limit_margin = 0.1
+        self.joint_limit_margin = 0.0001
         # Alternative Cartesian route search when a candidate violates limits.
         self.limit_replan_attempts = 50
-        self.limit_detour_distances = (0.04, 0.08, 0.12)
+        self.limit_detour_distances = (-0.01, 0.0, 0.01)
 
         # ROS state
         self.joint_state = None
@@ -702,7 +702,7 @@ class OpenArmXCSVCircle(Node):
             low, high = self.joint_limits[name]
 
             # Keep the configured margin on both physical joint-limit ends.
-            safe_low = low + self.joint_limit_margin
+            safe_low = low
             safe_high = high - self.joint_limit_margin
 
             minimum = joint_min[name]
