@@ -49,8 +49,10 @@ from std_srvs.srv import Trigger, SetBool
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
-from moveit_msgs.action import ExecuteTrajectory
+from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+from moveit_msgs.msg import Constraints, PositionConstraint, OrientationConstraint, BoundingVolume
 from moveit_msgs.srv import GetCartesianPath
+from shape_msgs.msg import SolidPrimitive
 
 
 class JointLimitMarginError(RuntimeError):
@@ -332,11 +334,18 @@ class OpenArmXCSVCircle(Node):
             "/servo_node/pause_servo"
         )
 
-        # Action
+        # Actions
         self.execute_client = ActionClient(
             self,
             ExecuteTrajectory,
             "/execute_trajectory"
+        )
+
+        # MoveIt OMPL planning action: initial and inter-group transfers.
+        self.move_group_client = ActionClient(
+            self,
+            MoveGroup,
+            "/move_action"
         )
 
         self.get_logger().info(
@@ -1092,6 +1101,92 @@ class OpenArmXCSVCircle(Node):
 
         return candidates
 
+    def plan_moveit_pose(self, target_pose):
+        """Plan a collision-checked MoveIt path to a group start pose."""
+        if not self.move_group_client.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("MoveIt planning action unavailable: /move_action")
+
+        goal = MoveGroup.Goal()
+        request = goal.request
+        request.group_name = self.group_name
+        request.num_planning_attempts = 5
+        request.allowed_planning_time = 10.0
+        request.max_velocity_scaling_factor = 0.15
+        request.max_acceleration_scaling_factor = 0.15
+        request.start_state.is_diff = True
+
+        constraints = Constraints()
+
+        position = PositionConstraint()
+        position.header.frame_id = self.base_frame
+        position.link_name = self.tcp_link
+        position.weight = 1.0
+
+        region = BoundingVolume()
+        sphere = SolidPrimitive()
+        sphere.type = SolidPrimitive.SPHERE
+        sphere.dimensions = [0.01]
+        region.primitives.append(sphere)
+
+        region_pose = PoseStamped()
+        region_pose.header.frame_id = self.base_frame
+        region_pose.pose.position.x = target_pose[0]
+        region_pose.pose.position.y = target_pose[1]
+        region_pose.pose.position.z = target_pose[2]
+        region_pose.pose.orientation.w = 1.0
+        region.primitive_poses.append(region_pose.pose)
+        position.constraint_region = region
+        constraints.position_constraints.append(position)
+
+        orientation = OrientationConstraint()
+        orientation.header.frame_id = self.base_frame
+        orientation.link_name = self.tcp_link
+        orientation.orientation.x = target_pose[3]
+        orientation.orientation.y = target_pose[4]
+        orientation.orientation.z = target_pose[5]
+        orientation.orientation.w = target_pose[6]
+        orientation.absolute_x_axis_tolerance = 0.05
+        orientation.absolute_y_axis_tolerance = 0.05
+        orientation.absolute_z_axis_tolerance = 0.05
+        orientation.weight = 1.0
+        constraints.orientation_constraints.append(orientation)
+
+        request.goal_constraints = [constraints]
+        goal.planning_options.plan_only = True
+        goal.planning_options.look_around = False
+        goal.planning_options.replan = False
+
+        self.get_logger().info(
+            "MoveIt pose planning: current TCP -> next group start pose"
+        )
+        future = self.move_group_client.send_goal_async(goal)
+        goal_handle = self.wait_future(
+            future, 15.0, "MoveIt pose-planning goal response"
+        )
+        if goal_handle is None or not goal_handle.accepted:
+            raise RuntimeError("MoveIt rejected pose-planning request")
+
+        result_future = goal_handle.get_result_async()
+        wrapped = self.wait_future(
+            result_future, 60.0, "MoveIt pose-planning result"
+        )
+        if wrapped is None:
+            raise RuntimeError("MoveIt returned no pose-planning result")
+
+        result = wrapped.result
+        if result.error_code.val != 1:
+            raise RuntimeError(
+                f"MoveIt pose planning failed: {result.error_code.val}"
+            )
+
+        trajectory = result.planned_trajectory
+        self.validate_trajectory(trajectory)
+        self.get_logger().info(
+            f"MoveIt pose plan accepted: {len(trajectory.joint_trajectory.points)} "
+            "trajectory points"
+        )
+        return trajectory
+
     def plan_cartesian_segment(self, target_pose):
         if not self.cartesian_client.wait_for_service(
             timeout_sec=10.0
@@ -1490,7 +1585,8 @@ class OpenArmXCSVCircle(Node):
         self,
         waypoint,
         group_id,
-        waypoint_index
+        waypoint_index,
+        use_moveit_pose_planning=False
     ):
         target = waypoint["pose"]
 
@@ -1514,7 +1610,13 @@ class OpenArmXCSVCircle(Node):
             f"{math.degrees(oe):.2f} deg"
         )
 
-        trajectory = self.plan_cartesian_segment(target)
+        if use_moveit_pose_planning:
+            self.get_logger().info(
+                "GROUP TRANSFER: using collision-checked MoveIt pose planning"
+            )
+            trajectory = self.plan_moveit_pose(target)
+        else:
+            trajectory = self.plan_cartesian_segment(target)
 
         self.execute_moveit_trajectory(trajectory)
 
@@ -1566,6 +1668,9 @@ class OpenArmXCSVCircle(Node):
 
         if not self.execute_client.wait_for_server(timeout_sec=5.0):
             raise RuntimeError("Required action server unavailable: /execute_trajectory")
+
+        if not self.move_group_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError("Required MoveIt planning action unavailable: /move_action")
 
         # Servo commands are expressed in robot_link_command_frame.
         # Resolve its TF now, rather than discovering a frame mismatch during correction.
@@ -1672,10 +1777,13 @@ class OpenArmXCSVCircle(Node):
                 waypoints,
                 start=1
             ):
+                # First point of each group is a planned transfer:
+                # initial pose -> group 1, and previous group -> next group.
                 self.process_waypoint(
                     waypoint,
                     group_id,
-                    index
+                    index,
+                    use_moveit_pose_planning=(index == 1)
                 )
 
                 completed += 1
