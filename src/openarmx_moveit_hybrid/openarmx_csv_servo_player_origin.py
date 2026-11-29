@@ -10,10 +10,11 @@ PURPOSE
 1. Load original 1_robot.csv.
 2. Read TCP pose from world -> openarmx_left_hand_tcp.
 3. Wait for TF callbacks before lookup.
-4. Plan each CSV waypoint using MoveIt Cartesian planning.
-5. Execute MoveIt trajectory sequentially when --execute is enabled.
-6. Correct TCP pose using MoveIt Servo after MoveIt execution.
-7. Verify every waypoint.
+4. Plan the first waypoint of each group with collision-checked MoveIt pose planning.
+5. Plan the remaining waypoints inside each group using MoveIt Cartesian planning.
+6. Execute each MoveIt trajectory sequentially when --execute is enabled.
+7. Correct TCP pose using MoveIt Servo after MoveIt execution.
+8. Verify every waypoint.
 
 TARGET TOLERANCE
 ----------------
