@@ -658,6 +658,19 @@ class OpenArmXCSVCircle(Node):
                 "actual_config_rad": actual_config,
                 "target_urdf_rad": target_urdf,
                 "target_config_rad": target_config,
+                # Backward-compatible keys; these values are V10 config radians.
+                "physical_lower_rad": low,
+                "physical_upper_rad": high,
+                "safe_lower_rad": safe_low,
+                "safe_upper_rad": safe_high,
+                "actual_rad": actual_config,
+                "target_rad": target_config,
+                "error_rad": (
+                    None if actual_config is None or target_config is None
+                    else target_config - actual_config
+                ),
+                "trajectory_min_rad": planned_range.get("min"),
+                "trajectory_max_rad": planned_range.get("max"),
                 "actual_within_safe_range": (
                     None if actual_config is None
                     else safe_low - 1e-9 <= actual_config <= safe_high + 1e-9
