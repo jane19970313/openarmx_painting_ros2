@@ -189,7 +189,8 @@ class OpenArmXCSVCircle(Node):
         # Robot configuration
         self.base_frame = "world"
         self.tcp_link = "openarmx_left_hand_tcp"
-        self.command_frame = "openarmx_body_link0"
+        # Must match servo_left.launch.py: robot_link_command_frame.
+        self.command_frame = "openarmx_left_link0"
         self.group_name = "left_arm"
 
         self.joint_names = [
@@ -669,7 +670,8 @@ class OpenArmXCSVCircle(Node):
         for name in self.joint_names:
             low, high = self.joint_limits[name]
 
-            safe_low = low 
+            # Keep the configured margin on both physical joint-limit ends.
+            safe_low = low + self.joint_limit_margin
             safe_high = high - self.joint_limit_margin
 
             minimum = joint_min[name]
@@ -776,7 +778,7 @@ class OpenArmXCSVCircle(Node):
                     ))
 
                     timestamp = float(row["t"])
-                    group_id = str(row["group_id"])
+                    group_id = str(row["group_id"]).strip()
 
                 except Exception as exc:
                     raise RuntimeError(
@@ -787,6 +789,16 @@ class OpenArmXCSVCircle(Node):
                     x, y, z,
                     q[0], q[1], q[2], q[3]
                 )
+
+                if not math.isfinite(timestamp):
+                    raise RuntimeError(
+                        f"Invalid timestamp at line {line_number}"
+                    )
+
+                if not group_id:
+                    raise RuntimeError(
+                        f"Empty group_id at line {line_number}"
+                    )
 
                 if not all(math.isfinite(v) for v in pose):
                     raise RuntimeError(
@@ -1498,6 +1510,34 @@ class OpenArmXCSVCircle(Node):
                 "Waypoint final tolerance verification failed"
             )
 
+
+    # ========================================================
+    # Execution preflight
+    # ========================================================
+
+    def preflight_execution_interfaces(self):
+        """Fail before motion if any required MoveIt/Servo interface is absent."""
+        checks = (
+            (self.cartesian_client, "/compute_cartesian_path"),
+            (self.start_servo_client, "/servo_node/start_servo"),
+            (self.stop_servo_client, "/servo_node/stop_servo"),
+        )
+
+        for client, name in checks:
+            if not client.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError(f"Required service unavailable: {name}")
+
+        if not self.execute_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError("Required action server unavailable: /execute_trajectory")
+
+        # Servo commands are expressed in robot_link_command_frame.
+        # Resolve its TF now, rather than discovering a frame mismatch during correction.
+        self.get_command_frame_orientation()
+
+        self.get_logger().info(
+            "Execution preflight passed: MoveIt, Servo services, action server and command-frame TF"
+        )
+
     # ========================================================
     # Main workflow
     # ========================================================
@@ -1549,6 +1589,9 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.wait_for_tf()
+
+        if self.execute_enabled:
+            self.preflight_execution_interfaces()
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
