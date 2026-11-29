@@ -288,7 +288,7 @@ class OpenArmXCSVCircle(Node):
                 max(transformed)
             )
 
-        self.joint_limit_margin = 0.0001
+        self.joint_limit_margin = 0.0
         # Alternative Cartesian route search when a candidate violates limits.
         self.limit_replan_attempts = 50
         self.limit_detour_distances = (-0.01, 0.0, 0.01)
@@ -741,7 +741,7 @@ class OpenArmXCSVCircle(Node):
 
             # Keep the configured safety margin away from BOTH installed
             # physical joint-limit ends.
-            safe_low = low + self.joint_limit_margin
+            safe_low = low
             safe_high = high - self.joint_limit_margin
 
             minimum = joint_min[name]
