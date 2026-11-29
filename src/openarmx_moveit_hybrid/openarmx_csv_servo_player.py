@@ -332,6 +332,9 @@ class OpenArmXCSVCircle(Node):
         # Cartesian route search geometry is intentionally not exposed as a GUI setting.
         self.limit_detour_distances = (0.04, 0.08, 0.12)
         self.last_trajectory_joint_range = {}
+        # DRY RUN must advance a virtual robot state between CSV waypoints.
+        self.virtual_joint_positions = None
+        self.virtual_tcp_pose = None
 
         # ROS state
         self.joint_state = None
@@ -993,7 +996,7 @@ class OpenArmXCSVCircle(Node):
     # Trajectory diagnostics
     # ========================================================
 
-    def validate_trajectory(self, robot_trajectory):
+    def validate_trajectory(self, robot_trajectory, start_positions=None):
         trajectory = robot_trajectory.joint_trajectory
         names = list(trajectory.joint_names)
         if len(names) != len(set(names)) or set(names) != set(self.joint_names):
@@ -1014,7 +1017,10 @@ class OpenArmXCSVCircle(Node):
         # MoveIt Cartesian trajectories commonly include the measured start state
         # as point 0. It is not a Cartesian path sample and may legitimately be
         # outside the configured safety margin while still inside physical limits.
-        measured_start = self.check_joint_state()
+        measured_start = (
+            self.check_joint_state()
+            if start_positions is None else dict(start_positions)
+        )
         first_is_measured_start = all(
             abs(
                 float(trajectory.points[0].positions[name_to_index[name]])
@@ -1655,8 +1661,17 @@ class OpenArmXCSVCircle(Node):
     def plan_cartesian_segment(self, target_pose):
         if not self.cartesian_client.wait_for_service(timeout_sec=10.0):
             raise RuntimeError("/compute_cartesian_path unavailable")
-        start_pose = self.get_tcp_pose()
-        start_positions = self.check_joint_state()
+        if (
+            not self.execute_enabled
+            and self.virtual_joint_positions is not None
+            and self.virtual_tcp_pose is not None
+        ):
+            start_pose = tuple(self.virtual_tcp_pose)
+            start_positions = dict(self.virtual_joint_positions)
+        else:
+            start_pose = self.get_tcp_pose()
+            start_positions = self.check_joint_state()
+
         ik_candidates = self._compute_multiseed_ik_candidates(
             target_pose, start_positions
         )
@@ -1723,7 +1738,7 @@ class OpenArmXCSVCircle(Node):
                         "Cartesian endpoint differs from selected IK branch: "
                         f"{endpoint_error:.4f} rad"
                     )
-                self.validate_trajectory(trajectory)
+                self.validate_trajectory(trajectory, start_positions=start_positions)
                 score = (
                     self._trajectory_candidate_score(trajectory)
                     + 0.1 * candidate["score"]
@@ -1749,7 +1764,7 @@ class OpenArmXCSVCircle(Node):
                 + " | ".join(errors[-5:])
             )
 
-        self.validate_trajectory(best_trajectory)
+        self.validate_trajectory(best_trajectory, start_positions=start_positions)
         self.get_logger().info(
             f"SELECTED MULTI-SEED IK BRANCH: {best_label}, score={best_score:.6f}"
         )
@@ -2174,6 +2189,16 @@ class OpenArmXCSVCircle(Node):
             }
         self.publish_telemetry(stage="MOVEIT_EXECUTION", force=True)
 
+        if not self.execute_enabled and joint_trajectory.points:
+            final_point = joint_trajectory.points[-1]
+            self.virtual_joint_positions = {
+                name: float(value)
+                for name, value in zip(
+                    joint_trajectory.joint_names, final_point.positions
+                )
+            }
+            self.virtual_tcp_pose = tuple(target)
+
         self.execute_moveit_trajectory(trajectory)
 
         if not self.execute_enabled:
@@ -2272,6 +2297,8 @@ class OpenArmXCSVCircle(Node):
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
+        self.virtual_tcp_pose = tuple(initial_pose)
+        self.virtual_joint_positions = dict(self.check_joint_state())
 
         self.get_logger().info(
             "Initial TCP pose:\n"
