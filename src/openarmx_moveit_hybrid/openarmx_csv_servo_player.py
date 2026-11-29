@@ -76,6 +76,11 @@ DEFAULT_PLAYER_CONFIG = {
     "limit_replan_attempts": 25,
     "position_tolerance": 0.005,
     "orientation_tolerance": 0.05235987755982989,
+    "cartesian_max_step": 0.0025,
+    "cartesian_min_fraction": 0.999,
+    "ik_candidate_joints": ["openarmx_left_joint2", "openarmx_left_joint4"],
+    "ik_candidate_offsets_rad": [-0.6, -0.3, 0.0, 0.3, 0.6],
+    "ik_constraint_tolerance_rad": 0.35,
     "servo_rate": 100,
     "servo_linear_gain": 0.8,
     "servo_angular_gain": 0.8,
@@ -311,9 +316,7 @@ class OpenArmXCSVCircle(Node):
         self.player_config = self._load_player_config()
         self._apply_player_config(self.player_config)
 
-        # Cartesian planning
-        self.cartesian_max_step = 0.0025
-        self.cartesian_min_fraction = 0.999
+        # Cartesian planning and redundant-joint posture search are configured in JSON.
         self.max_csv_jump = 0.50
 
         # Servo timing and acceleration limits remain internal controller safeguards.
@@ -463,6 +466,28 @@ class OpenArmXCSVCircle(Node):
             raise ValueError("limit_replan_attempts must be between 1 and 500")
         normalized["limit_replan_attempts"] = attempts
 
+        normalized["cartesian_max_step"] = float(config["cartesian_max_step"])
+        if not math.isfinite(normalized["cartesian_max_step"]) or normalized["cartesian_max_step"] <= 0.0:
+            raise ValueError("cartesian_max_step must be finite and > 0")
+        normalized["cartesian_min_fraction"] = float(config["cartesian_min_fraction"])
+        if not 0.0 < normalized["cartesian_min_fraction"] <= 1.0:
+            raise ValueError("cartesian_min_fraction must be in (0, 1]")
+        candidate_joints = config["ik_candidate_joints"]
+        expected_joint_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
+        if (not isinstance(candidate_joints, list) or not candidate_joints
+                or len(candidate_joints) != len(set(candidate_joints))
+                or any(name not in expected_joint_names for name in candidate_joints)):
+            raise ValueError("ik_candidate_joints must be a non-empty unique list of left-arm joints")
+        normalized["ik_candidate_joints"] = list(candidate_joints)
+        offsets = [float(value) for value in config["ik_candidate_offsets_rad"]]
+        if not offsets or any(not math.isfinite(value) for value in offsets):
+            raise ValueError("ik_candidate_offsets_rad must contain finite values")
+        normalized["ik_candidate_offsets_rad"] = offsets
+        constraint_tolerance = float(config["ik_constraint_tolerance_rad"])
+        if not math.isfinite(constraint_tolerance) or constraint_tolerance <= 0.0:
+            raise ValueError("ik_constraint_tolerance_rad must be finite and > 0")
+        normalized["ik_constraint_tolerance_rad"] = constraint_tolerance
+
         limits = config["joint_limits"]
         expected_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
         if not isinstance(limits, dict) or set(limits) != expected_names:
@@ -497,6 +522,11 @@ class OpenArmXCSVCircle(Node):
         self.limit_replan_attempts = validated["limit_replan_attempts"]
         self.position_tolerance = validated["position_tolerance"]
         self.orientation_tolerance = validated["orientation_tolerance"]
+        self.cartesian_max_step = validated["cartesian_max_step"]
+        self.cartesian_min_fraction = validated["cartesian_min_fraction"]
+        self.ik_candidate_joints = validated["ik_candidate_joints"]
+        self.ik_candidate_offsets_rad = validated["ik_candidate_offsets_rad"]
+        self.ik_constraint_tolerance_rad = validated["ik_constraint_tolerance_rad"]
         self.servo_rate = validated["servo_rate"]
         self.servo_linear_gain = validated["servo_linear_gain"]
         self.servo_angular_gain = validated["servo_angular_gain"]
@@ -1430,133 +1460,219 @@ class OpenArmXCSVCircle(Node):
 
         return candidates
 
-    def plan_cartesian_segment(self, target_pose):
-        if not self.cartesian_client.wait_for_service(
-            timeout_sec=10.0
-        ):
-            raise RuntimeError(
-                "/compute_cartesian_path unavailable"
+    def _make_ik_posture_candidates(self, start_positions):
+        """
+        Build deterministic redundant-joint posture targets.
+
+        The robot's measured start state is never modified. Each candidate adds
+        a path constraint around one joint posture so MoveIt's Cartesian IK
+        searches a different part of the 7-DOF solution manifold.
+        """
+        candidates = [(None, None)]
+        for joint_name in self.ik_candidate_joints:
+            current_urdf = float(start_positions[joint_name])
+            current_config = self.joint_position_to_config(joint_name, current_urdf)
+            _, _, safe_low, safe_high = self.effective_joint_bounds(joint_name)
+            reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
+                joint_name, (1.0, 0.0)
             )
+            for delta in self.ik_candidate_offsets_rad:
+                target_config = clamp(current_config + delta, safe_low, safe_high)
+                # Skip duplicate targets created by clamping at a joint limit.
+                if any(
+                    existing_name == joint_name
+                    and abs(existing_config - target_config) < 1e-4
+                    for existing_name, existing_config in candidates
+                    if existing_name is not None
+                ):
+                    continue
+                target_urdf = reflect * target_config + offset
+                candidates.append((joint_name, target_config))
+        return candidates
+
+    def _trajectory_candidate_score(self, robot_trajectory):
+        """Lower is better: prioritize safety margin, then joint continuity."""
+        trajectory = robot_trajectory.joint_trajectory
+        name_to_index = {
+            name: index for index, name in enumerate(trajectory.joint_names)
+        }
+        ranges = {}
+        for name in self.joint_names:
+            values = [
+                self.joint_position_to_config(
+                    name, point.positions[name_to_index[name]]
+                )
+                for point in trajectory.points
+            ]
+            low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            span = max(1e-6, safe_high - safe_low)
+            min_margin = min(
+                min(value - safe_low, safe_high - value) / span
+                for value in values
+            )
+            ranges[name] = (values, min_margin, span)
+
+        continuity_cost = 0.0
+        for values, _, span in ranges.values():
+            continuity_cost += sum(
+                ((values[index] - values[index - 1]) / span) ** 2
+                for index in range(1, len(values))
+            )
+        worst_margin = min(item[1] for item in ranges.values())
+        # The margin term dominates small path-length differences.
+        return continuity_cost + 4.0 * max(0.0, 0.20 - worst_margin)
+
+    def plan_cartesian_segment(self, target_pose):
+        if not self.cartesian_client.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError("/compute_cartesian_path unavailable")
 
         start_pose = self.get_tcp_pose()
-        detours = self._make_limit_detour_poses(
-            start_pose, target_pose
-        )
-        candidates = [None] + detours
-        candidates = candidates[:self.limit_replan_attempts]
+        start_positions = self.check_joint_state()
+        detours = self._make_limit_detour_poses(start_pose, target_pose)
+        route_candidates = [("DIRECT", None)] + [
+            (f"DETOUR-{index}", pose)
+            for index, pose in enumerate(detours)
+        ]
+        posture_candidates = self._make_ik_posture_candidates(start_positions)
 
-        last_error = None
+        # Try a direct Cartesian route with several redundant-joint posture
+        # targets before spending attempts on geometric detours.
+        attempts = []
+        for route_name, via_pose in route_candidates:
+            for posture_joint, posture_config in posture_candidates:
+                attempts.append((route_name, via_pose, posture_joint, posture_config))
+        attempts = attempts[:self.limit_replan_attempts]
 
-        for attempt, via_pose in enumerate(candidates, start=1):
-            route_name = (
-                "DIRECT"
-                if via_pose is None
-                else f"DETOUR-{attempt - 1}"
+        best_trajectory = None
+        best_score = float("inf")
+        best_label = None
+        errors = []
+
+        for attempt, (route_name, via_pose, posture_joint, posture_config) in enumerate(
+            attempts, start=1
+        ):
+            candidate_label = (
+                f"{route_name}/DEFAULT"
+                if posture_joint is None
+                else f"{route_name}/{posture_joint}={posture_config:.3f}rad(config)"
             )
-
             try:
                 request = GetCartesianPath.Request()
-
                 request.header.frame_id = self.base_frame
                 request.header.stamp = self.get_clock().now().to_msg()
-
                 request.start_state.is_diff = True
                 request.group_name = self.group_name
                 request.link_name = self.tcp_link
-
                 request.max_step = self.cartesian_max_step
                 request.jump_threshold = 0.0
                 request.avoid_collisions = True
 
-                # Keep the 7-DOF arm available, but constrain joint 4 to its
-                # interior safety band during Cartesian IK. The other six joints
-                # remain free to share the motion. Joint 4 is not locked.
-                j4_low, j4_high, j4_safe_low, j4_safe_high = (
-                    self.effective_joint_bounds("openarmx_left_joint4")
+                constraints = Constraints()
+                if posture_joint is not None:
+                    reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
+                        posture_joint, (1.0, 0.0)
+                    )
+                    target_urdf = reflect * posture_config + offset
+                    low, high, safe_low, safe_high = self.effective_joint_bounds(
+                        posture_joint
+                    )
+                    # Express limits in URDF coordinates, accounting for reflected joints.
+                    urdf_a = reflect * safe_low + offset
+                    urdf_b = reflect * safe_high + offset
+                    urdf_low, urdf_high = min(urdf_a, urdf_b), max(urdf_a, urdf_b)
+                    tolerance = self.ik_constraint_tolerance_rad
+                    constraint = JointConstraint()
+                    constraint.joint_name = posture_joint
+                    constraint.position = target_urdf
+                    constraint.tolerance_below = min(
+                        tolerance, max(0.0, target_urdf - urdf_low)
+                    )
+                    constraint.tolerance_above = min(
+                        tolerance, max(0.0, urdf_high - target_urdf)
+                    )
+                    constraint.weight = 1.0
+                    constraints.joint_constraints.append(constraint)
+
+                # Joint 4 remains free to move, but every accepted trajectory
+                # must keep it inside its configured safe band (validator below).
+                if posture_joint != "openarmx_left_joint4":
+                    j4_low, j4_high, j4_safe_low, j4_safe_high = (
+                        self.effective_joint_bounds("openarmx_left_joint4")
+                    )
+                    j4_constraint = JointConstraint()
+                    j4_constraint.joint_name = "openarmx_left_joint4"
+                    j4_constraint.position = 0.5 * (j4_safe_low + j4_safe_high)
+                    j4_constraint.tolerance_below = 0.5 * (
+                        j4_safe_high - j4_safe_low
+                    )
+                    j4_constraint.tolerance_above = 0.5 * (
+                        j4_safe_high - j4_safe_low
+                    )
+                    j4_constraint.weight = 1.0
+                    constraints.joint_constraints.append(j4_constraint)
+                request.path_constraints = constraints
+
+                waypoint_poses = (
+                    [target_pose] if via_pose is None else [via_pose, target_pose]
                 )
-                j4_constraint = JointConstraint()
-                j4_constraint.joint_name = "openarmx_left_joint4"
-                # The measured start may be at the physical zero endpoint.
-                # Permit that start while preventing joint 4 from approaching
-                # the upper endpoint; the validator requires monotonic escape
-                # into the full [safe_low, safe_high] band.
-                j4_constraint.position = 0.5 * (j4_low + j4_safe_high)
-                j4_constraint.tolerance_below = j4_constraint.position - j4_low
-                j4_constraint.tolerance_above = j4_safe_high - j4_constraint.position
-                j4_constraint.weight = 1.0
-                request.path_constraints = Constraints()
-                request.path_constraints.joint_constraints = [j4_constraint]
-
-                if via_pose is None:
-                    waypoint_poses = [target_pose]
-                else:
-                    waypoint_poses = [via_pose, target_pose]
-
                 request.waypoints = [
-                    self.pose_to_msg(pose).pose
-                    for pose in waypoint_poses
+                    self.pose_to_msg(pose).pose for pose in waypoint_poses
                 ]
 
                 self.get_logger().info(
-                    f"Cartesian route search {attempt}/"
-                    f"{len(candidates)}: {route_name}"
+                    f"Cartesian IK candidate {attempt}/{len(attempts)}: "
+                    f"{candidate_label}"
                 )
-
                 future = self.cartesian_client.call_async(request)
                 response = self.wait_future(
-                    future,
-                    30.0,
-                    f"Cartesian planning ({route_name})"
+                    future, 30.0, f"Cartesian IK candidate ({candidate_label})"
                 )
-
                 if response is None:
-                    raise RuntimeError(
-                        f"No Cartesian planning response ({route_name})"
-                    )
-
+                    raise RuntimeError("No Cartesian planning response")
                 if response.error_code.val != 1:
                     raise RuntimeError(
-                        f"Cartesian planning failed ({route_name}): "
-                        f"{response.error_code.val}"
+                        f"MoveIt error code {response.error_code.val}"
                     )
-
                 fraction = float(response.fraction)
-                self.get_logger().info(
-                    f"{route_name} Cartesian fraction: {fraction:.4f}"
-                )
-
                 if fraction < self.cartesian_min_fraction:
                     raise RuntimeError(
-                        f"{route_name} path incomplete: {fraction:.4f}"
+                        f"Cartesian fraction {fraction:.4f} < "
+                        f"{self.cartesian_min_fraction:.4f}"
                     )
 
                 trajectory = response.solution
                 self.validate_trajectory(trajectory)
-
+                score = self._trajectory_candidate_score(trajectory)
                 self.get_logger().info(
-                    f"VALID ROUTE FOUND: {route_name} "
-                    f"(attempt {attempt}/{len(candidates)})"
+                    f"Candidate accepted: {candidate_label}, score={score:.6f}"
                 )
-                return trajectory
+                if score < best_score:
+                    best_score = score
+                    best_trajectory = trajectory
+                    best_label = candidate_label
 
-            except JointLimitMarginError as exc:
-                last_error = exc
+            except (JointLimitMarginError, RuntimeError) as exc:
+                errors.append(f"{candidate_label}: {exc}")
                 self.get_logger().warning(
-                    f"{route_name} rejected by joint_limit_margin: {exc}"
+                    f"Cartesian IK candidate rejected: {candidate_label}: {exc}"
                 )
 
-            except RuntimeError as exc:
-                last_error = exc
-                self.get_logger().warning(
-                    f"{route_name} unavailable; trying another route: {exc}"
-                )
+        if best_trajectory is None:
+            details = " | ".join(errors[-5:])
+            raise RuntimeError(
+                "NO SAFE CARTESIAN IK CANDIDATE FOUND. "
+                f"Tried {len(attempts)} candidates; no motion was started. "
+                f"Last failures: {details}"
+            )
 
-        raise RuntimeError(
-            "NO SAFE CARTESIAN ROUTE FOUND. "
-            f"All {len(candidates)} route attempts failed. "
-            "Robot motion was not started for this waypoint. "
-            f"Last error: {last_error}"
+        # Re-run diagnostics on the selected trajectory so telemetry reflects
+        # the actual candidate rather than the last candidate evaluated.
+        self.validate_trajectory(best_trajectory)
+        self.get_logger().info(
+            f"SELECTED CARTESIAN IK CANDIDATE: {best_label}, "
+            f"score={best_score:.6f}"
         )
+        return best_trajectory
 
     # ========================================================
     # MoveIt execution
