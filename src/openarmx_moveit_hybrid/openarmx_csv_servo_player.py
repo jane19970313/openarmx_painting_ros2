@@ -1545,6 +1545,37 @@ class OpenArmXCSVCircle(Node):
         ]
         return state
 
+    def _format_ik_solution_diagnostics(self, positions):
+        """Format every returned joint in both URDF and V10 config coordinates."""
+        lines = []
+        for name in self.joint_names:
+            if name not in positions:
+                lines.append(f"{name}: MISSING")
+                continue
+            urdf_value = float(positions[name])
+            config_value = self.joint_position_to_config(name, urdf_value)
+            low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            if config_value < low - 1e-6 or config_value > high + 1e-6:
+                status = "PHYSICAL_LIMIT_VIOLATION"
+                excess = max(low - config_value, config_value - high, 0.0)
+            elif config_value < safe_low - 1e-6:
+                status = "BELOW_SAFE_BAND"
+                excess = safe_low - config_value
+            elif config_value > safe_high + 1e-6:
+                status = "ABOVE_SAFE_BAND"
+                excess = config_value - safe_high
+            else:
+                status = "SAFE"
+                excess = 0.0
+            lines.append(
+                f"{name}: urdf={urdf_value:+.6f}, "
+                f"config={config_value:+.6f}, "
+                f"physical=[{low:+.4f},{high:+.4f}], "
+                f"safe=[{safe_low:+.4f},{safe_high:+.4f}], "
+                f"status={status}, excess={excess:.6f}"
+            )
+        return "\\n".join(lines)
+
     def _joint_solution_is_safe(self, positions):
         for name in self.joint_names:
             if name not in positions or not math.isfinite(float(positions[name])):
@@ -1596,13 +1627,26 @@ class OpenArmXCSVCircle(Node):
                 )
                 if response is None or response.error_code.val != 1:
                     code = None if response is None else response.error_code.val
+                    self.get_logger().warning(
+                        f"IK RAW RESULT {index}/{len(seeds)} {label}: "
+                        f"no solution, MoveIt error_code={code}"
+                    )
                     raise RuntimeError(f"MoveIt IK error code {code}")
                 joint_state = response.solution.joint_state
                 values = dict(zip(joint_state.name, joint_state.position))
                 missing = [name for name in self.joint_names if name not in values]
                 if missing:
+                    self.get_logger().warning(
+                        f"IK RAW RESULT {index}/{len(seeds)} {label}: "
+                        f"response missing joints={missing}; "
+                        f"returned_names={joint_state.name}"
+                    )
                     raise RuntimeError(f"IK response missing joints: {missing}")
                 solution = {name: float(values[name]) for name in self.joint_names}
+                diagnostics = self._format_ik_solution_diagnostics(solution)
+                self.get_logger().info(
+                    f"IK FULL SOLUTION {index}/{len(seeds)} {label}:\\n{diagnostics}"
+                )
                 safe, reason = self._joint_solution_is_safe(solution)
                 if not safe:
                     raise RuntimeError(reason)
