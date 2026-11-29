@@ -1110,10 +1110,10 @@ class OpenArmXCSVCircle(Node):
         goal = MoveGroup.Goal()
         request = goal.request
         request.group_name = self.group_name
-        request.num_planning_attempts = 5
+        request.num_planning_attempts = 10
         request.allowed_planning_time = 10.0
-        request.max_velocity_scaling_factor = 0.15
-        request.max_acceleration_scaling_factor = 0.15
+        request.max_velocity_scaling_factor = 0.20
+        request.max_acceleration_scaling_factor = 0.1
         request.start_state.is_diff = True
 
         constraints = Constraints()
@@ -1126,7 +1126,7 @@ class OpenArmXCSVCircle(Node):
         region = BoundingVolume()
         sphere = SolidPrimitive()
         sphere.type = SolidPrimitive.SPHERE
-        sphere.dimensions = [0.01]
+        sphere.dimensions = [0.005]
         region.primitives.append(sphere)
 
         region_pose = PoseStamped()
@@ -1146,9 +1146,9 @@ class OpenArmXCSVCircle(Node):
         orientation.orientation.y = target_pose[4]
         orientation.orientation.z = target_pose[5]
         orientation.orientation.w = target_pose[6]
-        orientation.absolute_x_axis_tolerance = 0.05
-        orientation.absolute_y_axis_tolerance = 0.05
-        orientation.absolute_z_axis_tolerance = 0.05
+        orientation.absolute_x_axis_tolerance = 0.02
+        orientation.absolute_y_axis_tolerance = 0.02
+        orientation.absolute_z_axis_tolerance = 0.02
         orientation.weight = 1.0
         constraints.orientation_constraints.append(orientation)
 
