@@ -2145,7 +2145,8 @@ class OpenArmXCSVCircle(Node):
         self,
         waypoint,
         group_id,
-        waypoint_index
+        waypoint_index,
+        allow_start_skip=False
     ):
         target = waypoint["pose"]
         self.telemetry_group_id = str(group_id)
@@ -2176,6 +2177,29 @@ class OpenArmXCSVCircle(Node):
             f"{pe * 1000:.2f} mm, "
             f"{math.degrees(oe):.2f} deg"
         )
+
+        # The first CSV point may be the robot's measured starting TCP pose.
+        # If it is already reached within the configured Cartesian tolerances,
+        # do not ask IK/Cartesian planning to reproduce the current posture.
+        # This is a waypoint no-op only; all later waypoints retain the full
+        # IK, joint-limit, Cartesian-fraction, and trajectory validations.
+        if (
+            allow_start_skip
+            and pe <= self.position_tolerance
+            and oe <= self.orientation_tolerance
+        ):
+            self.get_logger().info(
+                "START WAYPOINT ALREADY REACHED: "
+                f"position_error={pe * 1000:.2f} mm, "
+                f"orientation_error={math.degrees(oe):.2f} deg; "
+                "skipping unnecessary MoveIt planning"
+            )
+            self.publish_telemetry(
+                stage="START_WAYPOINT_SKIPPED",
+                actual_pose=actual,
+                force=True
+            )
+            return
 
         trajectory = self.plan_cartesian_segment(target)
         joint_trajectory = trajectory.joint_trajectory
@@ -2337,6 +2361,7 @@ class OpenArmXCSVCircle(Node):
 
         # 5. Waypoints
         completed = 0
+        first_waypoint = True
 
         for group_id, waypoints in groups.items():
             self.get_logger().info(
@@ -2350,8 +2375,10 @@ class OpenArmXCSVCircle(Node):
                 self.process_waypoint(
                     waypoint,
                     group_id,
-                    index
+                    index,
+                    allow_start_skip=first_waypoint
                 )
+                first_waypoint = False
 
                 completed += 1
                 self.telemetry_completed = completed
