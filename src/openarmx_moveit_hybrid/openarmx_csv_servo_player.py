@@ -1538,8 +1538,11 @@ class OpenArmXCSVCircle(Node):
         ]
         posture_candidates = self._make_ik_posture_candidates(start_positions)
 
-        # Try a direct Cartesian route with several redundant-joint posture
-        # targets before spending attempts on geometric detours.
+        # GetCartesianPath has no public IK-seed field. Keep the measured
+        # start state intact and vary redundant-joint path constraints instead;
+        # this asks the Cartesian IK solver to explore alternative posture branches.
+        # Try a direct Cartesian route with several posture targets before
+        # spending attempts on geometric detours.
         attempts = []
         for route_name, via_pose in route_candidates:
             for posture_joint, posture_config in posture_candidates:
@@ -1576,22 +1579,28 @@ class OpenArmXCSVCircle(Node):
                         posture_joint, (1.0, 0.0)
                     )
                     target_urdf = reflect * posture_config + offset
-                    low, high, safe_low, safe_high = self.effective_joint_bounds(
+                    _, _, safe_low, safe_high = self.effective_joint_bounds(
                         posture_joint
                     )
-                    # Express limits in URDF coordinates, accounting for reflected joints.
-                    urdf_a = reflect * safe_low + offset
-                    urdf_b = reflect * safe_high + offset
+                    current_config = self.joint_position_to_config(
+                        posture_joint, start_positions[posture_joint]
+                    )
+                    # Include an out-of-band measured start so the path can
+                    # monotonically escape it; validate_trajectory enforces that.
+                    allowed_config_low = min(safe_low, current_config)
+                    allowed_config_high = max(safe_high, current_config)
+                    urdf_a = reflect * allowed_config_low + offset
+                    urdf_b = reflect * allowed_config_high + offset
                     urdf_low, urdf_high = min(urdf_a, urdf_b), max(urdf_a, urdf_b)
                     tolerance = self.ik_constraint_tolerance_rad
                     constraint = JointConstraint()
                     constraint.joint_name = posture_joint
                     constraint.position = target_urdf
-                    constraint.tolerance_below = min(
-                        tolerance, max(0.0, target_urdf - urdf_low)
+                    constraint.tolerance_below = max(
+                        tolerance, target_urdf - urdf_low
                     )
-                    constraint.tolerance_above = min(
-                        tolerance, max(0.0, urdf_high - target_urdf)
+                    constraint.tolerance_above = max(
+                        tolerance, urdf_high - target_urdf
                     )
                     constraint.weight = 1.0
                     constraints.joint_constraints.append(constraint)
@@ -1602,14 +1611,24 @@ class OpenArmXCSVCircle(Node):
                     j4_low, j4_high, j4_safe_low, j4_safe_high = (
                         self.effective_joint_bounds("openarmx_left_joint4")
                     )
+                    j4_current = self.joint_position_to_config(
+                        "openarmx_left_joint4",
+                        start_positions["openarmx_left_joint4"]
+                    )
+                    # If joint 4 starts outside the interior band, permit the
+                    # measured start and its escape corridor, never a further excursion.
+                    j4_allowed_low = min(j4_safe_low, j4_current)
+                    j4_allowed_high = max(j4_safe_high, j4_current)
                     j4_constraint = JointConstraint()
                     j4_constraint.joint_name = "openarmx_left_joint4"
-                    j4_constraint.position = 0.5 * (j4_safe_low + j4_safe_high)
+                    j4_constraint.position = 0.5 * (
+                        j4_allowed_low + j4_allowed_high
+                    )
                     j4_constraint.tolerance_below = 0.5 * (
-                        j4_safe_high - j4_safe_low
+                        j4_allowed_high - j4_allowed_low
                     )
                     j4_constraint.tolerance_above = 0.5 * (
-                        j4_safe_high - j4_safe_low
+                        j4_allowed_high - j4_allowed_low
                     )
                     j4_constraint.weight = 1.0
                     constraints.joint_constraints.append(j4_constraint)
