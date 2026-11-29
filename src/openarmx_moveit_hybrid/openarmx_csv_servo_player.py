@@ -473,6 +473,7 @@ class OpenArmXCSVCircle(Node):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{key} must be a finite number >= 0")
             normalized[key] = value
+        expected_joint_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
         overrides = config["dry_run_joint_limit_margin_overrides"]
         if not isinstance(overrides, dict):
             raise ValueError("dry_run_joint_limit_margin_overrides must be an object")
@@ -499,7 +500,6 @@ class OpenArmXCSVCircle(Node):
         if not 0.0 < normalized["cartesian_min_fraction"] <= 1.0:
             raise ValueError("cartesian_min_fraction must be in (0, 1]")
         candidate_joints = config["ik_candidate_joints"]
-        expected_joint_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
         if (not isinstance(candidate_joints, list) or not candidate_joints
                 or len(candidate_joints) != len(set(candidate_joints))
                 or any(name not in expected_joint_names for name in candidate_joints)):
