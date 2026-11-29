@@ -328,10 +328,6 @@ class OpenArmXCSVCircle(Node):
             )
 
         self.joint_limit_margin = 0.0
-        # Alternative Cartesian route search when a candidate violates limits.
-        self.limit_replan_attempts = 50
-        self.limit_detour_distances = (-0.01, 0.0, 0.01)
-
         # ROS state
         self.joint_state = None
         self.joint_state_received_at = None
@@ -1120,50 +1116,6 @@ class OpenArmXCSVCircle(Node):
     # ========================================================
     # MoveIt group-entry planning
     # ========================================================
-
-    def plan_moveit_pose(self, start_pose, target_pose):
-        """Generate deterministic Cartesian via-points around the direct segment."""
-        # Midpoint orientation uses a normalized quaternion blend.
-        q0 = tuple(start_pose[3:7])
-        q1 = tuple(target_pose[3:7])
-        if sum(a * b for a, b in zip(q0, q1)) < 0.0:
-            q1 = tuple(-v for v in q1)
-        q_mid = quaternion_normalize(
-            tuple(0.5 * (a + b) for a, b in zip(q0, q1))
-        )
-
-        midpoint = tuple(
-            0.5 * (start_pose[k] + target_pose[k])
-            for k in range(3)
-        )
-
-        # Axial and face-diagonal offsets explore different Cartesian corridors.
-        directions = [
-            (1, 0, 0), (-1, 0, 0),
-            (0, 1, 0), (0, -1, 0),
-            (0, 0, 1), (0, 0, -1),
-            (1, 1, 0), (1, -1, 0),
-            (-1, 1, 0), (-1, -1, 0),
-            (1, 0, 1), (1, 0, -1),
-            (-1, 0, 1), (-1, 0, -1),
-            (0, 1, 1), (0, 1, -1),
-            (0, -1, 1), (0, -1, -1),
-        ]
-
-        candidates = []
-        for distance in self.limit_detour_distances:
-            for direction in directions:
-                norm = math.sqrt(sum(v * v for v in direction))
-                offset = tuple(distance * v / norm for v in direction)
-                via = (
-                    midpoint[0] + offset[0],
-                    midpoint[1] + offset[1],
-                    midpoint[2] + offset[2],
-                    q_mid[0], q_mid[1], q_mid[2], q_mid[3]
-                )
-                candidates.append(via)
-
-        return candidates
 
     def plan_moveit_pose(self, target_pose):
         """Plan a collision-checked MoveIt path to a group start pose."""
