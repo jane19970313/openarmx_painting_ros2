@@ -1574,7 +1574,7 @@ class OpenArmXCSVCircle(Node):
                 f"safe=[{safe_low:+.4f},{safe_high:+.4f}], "
                 f"status={status}, excess={excess:.6f}"
             )
-        return "\\n".join(lines)
+        return "\n".join(lines)
 
     def _joint_solution_is_safe(self, positions):
         for name in self.joint_names:
@@ -1645,7 +1645,7 @@ class OpenArmXCSVCircle(Node):
                 solution = {name: float(values[name]) for name in self.joint_names}
                 diagnostics = self._format_ik_solution_diagnostics(solution)
                 self.get_logger().info(
-                    f"IK FULL SOLUTION {index}/{len(seeds)} {label}:\\n{diagnostics}"
+                    f"IK FULL SOLUTION {index}/{len(seeds)} {label}:\n{diagnostics}"
                 )
                 safe, reason = self._joint_solution_is_safe(solution)
                 if not safe:
