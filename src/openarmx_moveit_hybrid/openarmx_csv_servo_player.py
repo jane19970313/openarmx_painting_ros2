@@ -56,6 +56,21 @@ from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath
 
 
+# V10 config coordinates -> generated URDF coordinates: q_urdf = reflect*q_config + offset.
+JOINT_LIMIT_COORDINATE_TRANSFORMS = {
+    "openarmx_left_joint1": (1.0, -2.094396),
+    "openarmx_left_joint2": (-1.0, -math.pi / 2.0),
+}
+SERVO_STATUS_LABELS = {
+    -1: "INVALID", 0: "NO_WARNING",
+    1: "DECELERATE_FOR_APPROACHING_SINGULARITY",
+    2: "HALT_FOR_SINGULARITY",
+    3: "DECELERATE_FOR_LEAVING_SINGULARITY",
+    4: "DECELERATE_FOR_COLLISION",
+    5: "HALT_FOR_COLLISION", 6: "JOINT_BOUND",
+}
+SERVO_HALT_STATUS_CODES = {-1, 2, 5, 6}
+
 DEFAULT_PLAYER_CONFIG = {
     "joint_limit_margin": 0.02,
     "limit_replan_attempts": 25,
@@ -515,6 +530,14 @@ class OpenArmXCSVCircle(Node):
             self.get_logger().error(response.message)
         return response
 
+    @staticmethod
+    def joint_position_to_config(joint_name, urdf_position):
+        """Convert MoveIt/URDF joint coordinates back to V10 config coordinates."""
+        reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
+            joint_name, (1.0, 0.0)
+        )
+        return (float(urdf_position) - offset) / reflect
+
     def effective_joint_bounds(self, joint_name):
         low, high = self.joint_limits[joint_name]
         margin = self.joint_limit_margin
@@ -537,8 +560,24 @@ class OpenArmXCSVCircle(Node):
         self.publish_telemetry()
 
     def servo_status_callback(self, msg):
-        self.servo_status = int(msg.data)
+        self.servo_status = int(msg.code)
+        self.servo_status_message = str(msg.message)
         self.servo_status_received_at = time.monotonic()
+
+    def check_servo_status(self, max_age=0.5):
+        if self.servo_status is None or self.servo_status_received_at is None:
+            raise RuntimeError("No MoveIt Servo status received")
+        age = time.monotonic() - self.servo_status_received_at
+        if age > max_age:
+            raise RuntimeError(f"Stale MoveIt Servo status: {age:.3f}s")
+        code = int(self.servo_status)
+        label = SERVO_STATUS_LABELS.get(code, f"UNKNOWN({code})")
+        if code in SERVO_HALT_STATUS_CODES:
+            raise RuntimeError(
+                f"MoveIt Servo entered halt/error state {label}: "
+                f"{self.servo_status_message}"
+            )
+        return code
 
     def publish_telemetry(
         self, stage=None, actual_pose=None,
@@ -594,22 +633,33 @@ class OpenArmXCSVCircle(Node):
         joint_limit_state = {}
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
-            actual = joint_actual.get(name)
-            target = joint_target.get(name)
+            actual_urdf = joint_actual.get(name)
+            target_urdf = joint_target.get(name)
+            actual_config = (
+                None if actual_urdf is None
+                else self.joint_position_to_config(name, actual_urdf)
+            )
+            target_config = (
+                None if target_urdf is None
+                else self.joint_position_to_config(name, target_urdf)
+            )
             planned_range = self.last_trajectory_joint_range.get(name, {})
             joint_limit_state[name] = {
-                "physical_lower_rad": low,
-                "physical_upper_rad": high,
-                "safe_lower_rad": safe_low,
-                "safe_upper_rad": safe_high,
-                "actual_rad": actual,
-                "target_rad": target,
-                "error_rad": joint_error.get(name),
+                "coordinate_system": "v10_config",
+                "config_lower_rad": low,
+                "config_upper_rad": high,
+                "safe_config_lower_rad": safe_low,
+                "safe_config_upper_rad": safe_high,
+                "actual_urdf_rad": actual_urdf,
+                "actual_config_rad": actual_config,
+                "target_urdf_rad": target_urdf,
+                "target_config_rad": target_config,
                 "actual_within_safe_range": (
-                    None if actual is None else safe_low - 1e-9 <= actual <= safe_high + 1e-9
+                    None if actual_config is None
+                    else safe_low - 1e-9 <= actual_config <= safe_high + 1e-9
                 ),
-                "trajectory_min_rad": planned_range.get("min"),
-                "trajectory_max_rad": planned_range.get("max")
+                "trajectory_min_config_rad": planned_range.get("min"),
+                "trajectory_max_config_rad": planned_range.get("max")
             }
 
         payload = {
@@ -638,7 +688,12 @@ class OpenArmXCSVCircle(Node):
             "joint_error_rad": joint_error,
             "linear_correction_mps": list(self.telemetry_linear_correction),
             "angular_correction_rps": list(self.telemetry_angular_correction),
-            "servo_status": self.servo_status
+            "servo_status": self.servo_status,
+            "servo_status_message": self.servo_status_message,
+            "servo_status_label": (
+                SERVO_STATUS_LABELS.get(self.servo_status, "UNKNOWN")
+                if self.servo_status is not None else None
+            )
         }
         msg = String()
         msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
@@ -890,128 +945,66 @@ class OpenArmXCSVCircle(Node):
     def validate_trajectory(self, robot_trajectory):
         trajectory = robot_trajectory.joint_trajectory
         names = list(trajectory.joint_names)
-
-        if names != self.joint_names:
+        if len(names) != len(set(names)) or set(names) != set(self.joint_names):
             raise RuntimeError(
                 "Unexpected trajectory joint names.\n"
-                f"Expected: {self.joint_names}\n"
-                f"Received: {names}"
+                f"Expected joints: {self.joint_names}\n"
+                f"Received joints: {names}"
             )
-
         if not trajectory.points:
             raise RuntimeError("Empty trajectory")
 
+        name_to_index = {name: index for index, name in enumerate(names)}
         previous_time = -1.0
-
-        joint_min = {
-            name: float("inf")
-            for name in self.joint_names
-        }
-
-        joint_max = {
-            name: float("-inf")
-            for name in self.joint_names
-        }
+        joint_min = {name: float("inf") for name in self.joint_names}
+        joint_max = {name: float("-inf") for name in self.joint_names}
         violations = []
 
-        for index, point in enumerate(trajectory.points):
-            if len(point.positions) != len(self.joint_names):
-                raise RuntimeError(
-                    f"Invalid joint count at point {index}"
-                )
-
-            seconds = (
-                point.time_from_start.sec
-                + point.time_from_start.nanosec / 1e9
-            )
-
+        for point_index, point in enumerate(trajectory.points):
+            if len(point.positions) != len(names):
+                raise RuntimeError(f"Invalid joint count at point {point_index}")
+            seconds = point.time_from_start.sec + point.time_from_start.nanosec / 1e9
             if seconds <= previous_time:
-                raise RuntimeError(
-                    "Trajectory time is not strictly increasing"
-                )
-
+                raise RuntimeError("Trajectory time is not strictly increasing")
             previous_time = seconds
+            for name in self.joint_names:
+                urdf_position = float(point.positions[name_to_index[name]])
+                if not math.isfinite(urdf_position):
+                    raise RuntimeError(f"Invalid position: {name}, point={point_index}")
+                config_position = self.joint_position_to_config(name, urdf_position)
+                joint_min[name] = min(joint_min[name], config_position)
+                joint_max[name] = max(joint_max[name], config_position)
 
-            for name, position in zip(names, point.positions):
-                if not math.isfinite(position):
-                    raise RuntimeError(
-                        f"Invalid position: {name}, point={index}"
-                    )
-
-                joint_min[name] = min(
-                    joint_min[name],
-                    position
-                )
-
-                joint_max[name] = max(
-                    joint_max[name],
-                    position
-                )
-
-        self.get_logger().info(
-            "========== TRAJECTORY JOINT DIAGNOSTICS =========="
-        )
-
+        self.get_logger().info("========== TRAJECTORY JOINT DIAGNOSTICS ==========")
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
-
-            minimum = joint_min[name]
-            maximum = joint_max[name]
-
-            violation = (
-                minimum < safe_low
-                or maximum > safe_high
-            )
-
-            status = (
-                "REJECTED: JOINT LIMIT MARGIN"
-                if violation
-                else "PASS"
-            )
-
+            minimum, maximum = joint_min[name], joint_max[name]
+            violation = minimum < safe_low or maximum > safe_high
+            status = "REJECTED: JOINT LIMIT MARGIN" if violation else "PASS"
             self.get_logger().info(
-                f"{name}: "
-                f"min={minimum:.5f}, "
-                f"max={maximum:.5f}, "
-                f"physical=[{low:.5f}, {high:.5f}], "
-                f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
-                f"status={status}"
+                f"{name}: V10-config min={minimum:.5f}, max={maximum:.5f}, "
+                f"limits=[{low:.5f}, {high:.5f}], safe=[{safe_low:.5f}, "
+                f"{safe_high:.5f}], status={status}"
             )
-
             if violation:
                 violations.append(
-                    f"{name}: trajectory=[{minimum:.5f}, {maximum:.5f}], "
+                    f"{name}: config trajectory=[{minimum:.5f}, {maximum:.5f}], "
                     f"allowed=[{safe_low:.5f}, {safe_high:.5f}]"
                 )
-
         if violations:
             raise JointLimitMarginError(
-                "Trajectory rejected by joint_limit_margin: "
+                "Trajectory rejected by V10-config joint_limit_margin: "
                 + " | ".join(violations)
             )
-
-        self.get_logger().info(
-            f"Trajectory points: {len(trajectory.points)}"
-        )
-
-        self.get_logger().info(
-            f"Trajectory duration: {previous_time:.3f} sec"
-        )
-
+        self.get_logger().info(f"Trajectory points: {len(trajectory.points)}")
+        self.get_logger().info(f"Trajectory duration: {previous_time:.3f} sec")
         self.last_trajectory_joint_range = {
-            name: {
-                "min": float(joint_min[name]),
-                "max": float(joint_max[name])
-            }
+            name: {"min": float(joint_min[name]), "max": float(joint_max[name])}
             for name in self.joint_names
         }
+        self.get_logger().info("==================================================")
 
-        self.get_logger().info(
-            "=================================================="
-        )
-
-        # Diagnostic only. This method does NOT approve
-        # a trajectory for physical execution.
+        # Diagnostic only. This method does NOT approve a trajectory for physical execution.
 
     # ========================================================
     # CSV
