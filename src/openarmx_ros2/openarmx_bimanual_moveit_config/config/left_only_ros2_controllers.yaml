@@ -24,16 +24,18 @@ left_joint_trajectory_controller:
       - openarmx_left_joint7
     command_interfaces:
       - position
+    # Jazzy JointTrajectoryController supports position, velocity,
+    # and acceleration state interfaces; effort is not accepted here.
     state_interfaces:
       - position
       - velocity
-      - effort
 
 left_gripper_controller:
   ros__parameters:
-    joints:
-      - openarmx_left_finger_joint1
+    # Jazzy GripperActionController uses the singular 'joint' parameter.
+    joint: openarmx_left_finger_joint1
     command_interfaces:
       - position
     state_interfaces:
       - position
+      - velocity
