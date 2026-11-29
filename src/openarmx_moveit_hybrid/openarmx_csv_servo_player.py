@@ -73,6 +73,10 @@ SERVO_HALT_STATUS_CODES = {-1, 2, 5, 6}
 
 DEFAULT_PLAYER_CONFIG = {
     "joint_limit_margin": 0.1,
+    "dry_run_joint_limit_margin_overrides": {
+        "openarmx_left_joint2": 0.05,
+        "openarmx_left_joint4": 0.05
+    },
     "limit_replan_attempts": 25,
     "cartesian_position_tolerance_m": 0.005,
     "cartesian_orientation_tolerance_rad": 0.05235987755982989,
@@ -469,6 +473,20 @@ class OpenArmXCSVCircle(Node):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{key} must be a finite number >= 0")
             normalized[key] = value
+        overrides = config["dry_run_joint_limit_margin_overrides"]
+        if not isinstance(overrides, dict):
+            raise ValueError("dry_run_joint_limit_margin_overrides must be an object")
+        normalized_overrides = {}
+        for name, raw_margin in overrides.items():
+            if name not in expected_joint_names:
+                raise ValueError(f"Unknown joint in dry-run margin overrides: {name}")
+            value = float(raw_margin)
+            low, high = config["joint_limits"][name]
+            if not math.isfinite(value) or value < 0.0 or 2.0 * value >= float(high) - float(low):
+                raise ValueError(f"Invalid dry-run margin override for {name}: {value}")
+            normalized_overrides[name] = value
+        normalized["dry_run_joint_limit_margin_overrides"] = normalized_overrides
+
         attempts = int(config["limit_replan_attempts"])
         if attempts < 1 or attempts > 500:
             raise ValueError("limit_replan_attempts must be between 1 and 500")
@@ -543,6 +561,15 @@ class OpenArmXCSVCircle(Node):
         self.joint_limits = {
             name: tuple(bounds) for name, bounds in validated["joint_limits"].items()
         }
+        if not self.execute_enabled and validated["dry_run_joint_limit_margin_overrides"]:
+            self.get_logger().warning(
+                "DRY-RUN-ONLY joint margin overrides active: "
+                + ", ".join(
+                    f"{name}={value:.3f} rad"
+                    for name, value in validated["dry_run_joint_limit_margin_overrides"].items()
+                )
+                + "; real execution always uses joint_limit_margin"
+            )
 
     def reload_player_config_callback(self, request, response):
         active_stages = {
@@ -578,7 +605,12 @@ class OpenArmXCSVCircle(Node):
     def effective_joint_bounds(self, joint_name):
         low, high = self.joint_limits[joint_name]
         margin = self.joint_limit_margin
-        # The margin applies to both physical endpoints, including a zero lower limit.
+        if not self.execute_enabled:
+            margin = self.player_config["dry_run_joint_limit_margin_overrides"].get(
+                joint_name, margin
+            )
+        # Dry-run overrides are planning diagnostics only. Real execution always
+        # uses the configured global margin and never inherits these overrides.
         safe_low = low + margin
         safe_high = high - margin
         return low, high, safe_low, safe_high
