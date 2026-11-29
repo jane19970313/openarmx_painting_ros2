@@ -249,8 +249,15 @@ class OpenArmXCSVCircle(Node):
         # Feedback freshness
         self.max_feedback_age = 0.5
 
-        # Joint limits (rad)
-        self.joint_limits = {
+        # Raw v10 joint_limits.yaml bounds (rad).
+        # Convert them exactly as openarmx_arm.xacro does for the LEFT arm:
+        #   joint1: reflect=+1, offset=-2.094396
+        #   joint2: reflect=-1, offset=-pi/2
+        #   joint3..7: reflect=+1, offset=0
+        # The joint2 kinematic roll offset (+pi/2 in YAML, reflected to
+        # -pi/2 for the left arm) changes the URDF joint frame orientation;
+        # it is NOT added again to JointState positions.
+        raw_joint_limits = {
             self.joint_names[0]: (-1.25, 3.00),
             self.joint_names[1]: (-1.70, 1.70),
             self.joint_names[2]: (-1.57, 1.57),
@@ -259,6 +266,27 @@ class OpenArmXCSVCircle(Node):
             self.joint_names[5]: (-0.75, 0.75),
             self.joint_names[6]: (-1.40, 1.40),
         }
+
+        # (axis reflection, installed limit offset), matching
+        # openarmx-limits in openarmx_arm.xacro for arm_prefix='left_'.
+        joint_limit_transforms = {
+            self.joint_names[0]: (1.0, -2.094396),
+            self.joint_names[1]: (-1.0, -math.pi / 2.0),
+        }
+
+        self.joint_limits = {}
+        for joint_name, (raw_low, raw_high) in raw_joint_limits.items():
+            reflect, offset = joint_limit_transforms.get(
+                joint_name, (1.0, 0.0)
+            )
+            transformed = (
+                raw_low * reflect + offset,
+                raw_high * reflect + offset
+            )
+            self.joint_limits[joint_name] = (
+                min(transformed),
+                max(transformed)
+            )
 
         self.joint_limit_margin = 0.0001
         # Alternative Cartesian route search when a candidate violates limits.
@@ -711,8 +739,9 @@ class OpenArmXCSVCircle(Node):
         for name in self.joint_names:
             low, high = self.joint_limits[name]
 
-            # Keep the configured margin on both physical joint-limit ends.
-            safe_low = low
+            # Keep the configured safety margin away from BOTH installed
+            # physical joint-limit ends.
+            safe_low = low + self.joint_limit_margin
             safe_high = high - self.joint_limit_margin
 
             minimum = joint_min[name]
@@ -733,7 +762,7 @@ class OpenArmXCSVCircle(Node):
                 f"{name}: "
                 f"min={minimum:.5f}, "
                 f"max={maximum:.5f}, "
-                f"physical=[{low:.5f}, {high:.5f}], "
+                f"installed_physical=[{low:.5f}, {high:.5f}], "
                 f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
                 f"status={status}"
             )
