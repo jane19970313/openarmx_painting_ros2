@@ -74,8 +74,8 @@ SERVO_HALT_STATUS_CODES = {-1, 2, 5, 6}
 DEFAULT_PLAYER_CONFIG = {
     "joint_limit_margin": 0.1,
     "limit_replan_attempts": 25,
-    "position_tolerance": 0.005,
-    "orientation_tolerance": 0.05235987755982989,
+    "cartesian_position_tolerance_m": 0.005,
+    "cartesian_orientation_tolerance_rad": 0.05235987755982989,
     "cartesian_max_step": 0.0025,
     "cartesian_min_fraction": 0.999,
     "ik_candidate_joints": ["openarmx_left_joint2", "openarmx_left_joint4"],
@@ -447,7 +447,7 @@ class OpenArmXCSVCircle(Node):
             )
         normalized = dict(config)
         for key in (
-            "position_tolerance", "orientation_tolerance", "servo_rate",
+            "cartesian_position_tolerance_m", "cartesian_orientation_tolerance_rad", "servo_rate",
             "max_linear_speed", "max_angular_speed"
         ):
             value = float(config[key])
@@ -520,8 +520,8 @@ class OpenArmXCSVCircle(Node):
         self.player_config = validated
         self.joint_limit_margin = validated["joint_limit_margin"]
         self.limit_replan_attempts = validated["limit_replan_attempts"]
-        self.position_tolerance = validated["position_tolerance"]
-        self.orientation_tolerance = validated["orientation_tolerance"]
+        self.position_tolerance = validated["cartesian_position_tolerance_m"]
+        self.orientation_tolerance = validated["cartesian_orientation_tolerance_rad"]
         self.cartesian_max_step = validated["cartesian_max_step"]
         self.cartesian_min_fraction = validated["cartesian_min_fraction"]
         self.ik_candidate_joints = validated["ik_candidate_joints"]
@@ -1506,9 +1506,12 @@ class OpenArmXCSVCircle(Node):
             ]
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
             span = max(1e-6, safe_high - safe_low)
+            # Point zero is the measured robot state. Safety validation
+            # separately permits it to start outside the margin and escape.
+            path_values = values[1:] if len(values) > 1 else values
             min_margin = min(
                 min(value - safe_low, safe_high - value) / span
-                for value in values
+                for value in path_values
             )
             ranges[name] = (values, min_margin, span)
 
