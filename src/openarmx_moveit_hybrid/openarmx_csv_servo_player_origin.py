@@ -45,7 +45,7 @@ import tf2_ros
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from moveit_msgs.msg import ServoStatus
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -327,14 +327,9 @@ class OpenArmXCSVCircle(Node):
             "/compute_cartesian_path"
         )
 
-        self.start_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/start_servo"
-        )
-
-        self.stop_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/stop_servo"
+        self.pause_servo_client = self.create_client(
+            SetBool,
+            "/servo_node/pause_servo"
         )
 
         # Action
@@ -1217,55 +1212,62 @@ class OpenArmXCSVCircle(Node):
             )
             return
 
-        if not self.execute_client.wait_for_server(
-            timeout_sec=10.0
-        ):
-            raise RuntimeError(
-                "/execute_trajectory unavailable"
+        # Pause Servo while MoveIt owns the trajectory controller.
+        self.set_servo_paused(True)
+        try:
+    
+            if not self.execute_client.wait_for_server(
+                timeout_sec=10.0
+            ):
+                raise RuntimeError(
+                    "/execute_trajectory unavailable"
+                )
+    
+            goal = ExecuteTrajectory.Goal()
+    
+            # ROS 2 Humble installed API:
+            # assign trajectory only. Do not assign trajectory_start.
+            goal.trajectory = trajectory
+    
+            future = self.execute_client.send_goal_async(goal)
+    
+            goal_handle = self.wait_future(
+                future,
+                10.0,
+                "ExecuteTrajectory goal response"
             )
-
-        goal = ExecuteTrajectory.Goal()
-
-        # ROS 2 Humble installed API:
-        # assign trajectory only. Do not assign trajectory_start.
-        goal.trajectory = trajectory
-
-        future = self.execute_client.send_goal_async(goal)
-
-        goal_handle = self.wait_future(
-            future,
-            10.0,
-            "ExecuteTrajectory goal response"
-        )
-
-        if goal_handle is None or not goal_handle.accepted:
-            raise RuntimeError(
-                "MoveIt rejected trajectory"
+    
+            if goal_handle is None or not goal_handle.accepted:
+                raise RuntimeError(
+                    "MoveIt rejected trajectory"
+                )
+    
+            result_future = goal_handle.get_result_async()
+    
+            wrapped_result = self.wait_future(
+                result_future,
+                120.0,
+                "MoveIt execution result"
             )
-
-        result_future = goal_handle.get_result_async()
-
-        wrapped_result = self.wait_future(
-            result_future,
-            120.0,
-            "MoveIt execution result"
-        )
-
-        if wrapped_result is None:
-            raise RuntimeError(
-                "MoveIt returned no result"
+    
+            if wrapped_result is None:
+                raise RuntimeError(
+                    "MoveIt returned no result"
+                )
+    
+            error_code = wrapped_result.result.error_code.val
+    
+            if error_code != 1:
+                raise RuntimeError(
+                    f"MoveIt execution error: {error_code}"
+                )
+    
+            self.get_logger().info(
+                "MoveIt trajectory execution completed"
             )
-
-        error_code = wrapped_result.result.error_code.val
-
-        if error_code != 1:
-            raise RuntimeError(
-                f"MoveIt execution error: {error_code}"
-            )
-
-        self.get_logger().info(
-            "MoveIt trajectory execution completed"
-        )
+    
+        finally:
+            self.set_servo_paused(False)
 
     # ========================================================
     # Servo command frame conversion
@@ -1316,34 +1318,22 @@ class OpenArmXCSVCircle(Node):
     # Trigger services
     # ========================================================
 
-    def call_trigger(self, client, service_name):
-        if not client.wait_for_service(timeout_sec=10.0):
-            raise RuntimeError(
-                f"Service unavailable: {service_name}"
-            )
-
-        future = client.call_async(Trigger.Request())
-
+    def set_servo_paused(self, paused, allow_stop=False):
+        """Jazzy MoveIt Servo: SetBool true pauses; false resumes."""
+        service_name = "/servo_node/pause_servo"
+        if not self.pause_servo_client.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError(f"Service unavailable: {service_name}")
+        request = SetBool.Request()
+        request.data = bool(paused)
+        future = self.pause_servo_client.call_async(request)
         response = self.wait_future(
-            future,
-            5.0,
-            service_name
+            future, 5.0, service_name
         )
-
-        if response is None:
-            raise RuntimeError(
-                f"No response from {service_name}"
-            )
-
-        if not response.success:
-            raise RuntimeError(
-                f"{service_name} failed: {response.message}"
-            )
-
-        self.get_logger().info(
-            f"{service_name}: {response.message}"
-        )
-
+        if response is None or not response.success:
+            message = "no response" if response is None else response.message
+            raise RuntimeError(f"{service_name} failed: {message}")
+        state = "PAUSED" if paused else "RESUMED"
+        self.get_logger().info(f"MoveIt Servo {state}: {response.message}")
         return response
 
     # ========================================================
@@ -1380,10 +1370,7 @@ class OpenArmXCSVCircle(Node):
             # Capture the time before starting so an old status message cannot
             # be mistaken for confirmation that Servo is active.
             servo_start_request_time = time.monotonic()
-            self.call_trigger(
-                self.start_servo_client,
-                "/servo_node/start_servo"
-            )
+            self.set_servo_paused(False)
 
             status_deadline = time.monotonic() + 2.0
             while rclpy.ok():
@@ -1489,10 +1476,7 @@ class OpenArmXCSVCircle(Node):
                 )
 
             try:
-                self.call_trigger(
-                    self.stop_servo_client,
-                    "/servo_node/stop_servo"
-                )
+                self.set_servo_paused(True)
             except Exception as exc:
                 self.get_logger().error(
                     f"Servo stop failed: {exc}"
@@ -1573,8 +1557,7 @@ class OpenArmXCSVCircle(Node):
         """Fail before motion if any required MoveIt/Servo interface is absent."""
         checks = (
             (self.cartesian_client, "/compute_cartesian_path"),
-            (self.start_servo_client, "/servo_node/start_servo"),
-            (self.stop_servo_client, "/servo_node/stop_servo"),
+            (self.pause_servo_client, "/servo_node/pause_servo"),
         )
 
         for client, name in checks:
@@ -1763,10 +1746,7 @@ def main():
                 pass
 
             try:
-                node.call_trigger(
-                    node.stop_servo_client,
-                    "/servo_node/stop_servo"
-                )
+                node.set_servo_paused(True)
             except Exception:
                 pass
 
