@@ -1066,18 +1066,17 @@ class OpenArmXCSVCircle(Node):
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
             minimum, maximum = joint_min[name], joint_max[name]
-            violation = minimum < safe_low or maximum > safe_high
-            status = "REJECTED: JOINT LIMIT MARGIN" if violation else "PASS"
+            violation = any(item.startswith(f"{name}:") for item in violations)
+            status = "REJECTED" if violation else "PASS"
+            if not math.isfinite(minimum) or not math.isfinite(maximum):
+                range_text = "no Cartesian samples"
+            else:
+                range_text = f"min={minimum:.5f}, max={maximum:.5f}"
             self.get_logger().info(
-                f"{name}: V10-config min={minimum:.5f}, max={maximum:.5f}, "
+                f"{name}: V10-config {range_text}, "
                 f"limits=[{low:.5f}, {high:.5f}], safe=[{safe_low:.5f}, "
                 f"{safe_high:.5f}], status={status}"
             )
-            if violation:
-                violations.append(
-                    f"{name}: config trajectory=[{minimum:.5f}, {maximum:.5f}], "
-                    f"allowed=[{safe_low:.5f}, {safe_high:.5f}]"
-                )
         if violations:
             raise JointLimitMarginError(
                 "Trajectory rejected by V10-config joint_limit_margin: "
