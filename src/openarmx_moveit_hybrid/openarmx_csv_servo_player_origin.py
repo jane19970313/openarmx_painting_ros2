@@ -44,7 +44,7 @@ import tf2_ros
 
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Int8
+from moveit_msgs.msg import ServoStatus
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
@@ -267,6 +267,7 @@ class OpenArmXCSVCircle(Node):
         self.joint_state_received_at = None
 
         self.servo_status = None
+        self.servo_status_message = ""
         self.servo_status_received_at = None
 
         # RViz trajectory visualization (world frame)
@@ -295,7 +296,7 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.servo_status_sub = self.create_subscription(
-            Int8,
+            ServoStatus,
             "/servo_node/status",
             self.servo_status_callback,
             20
@@ -360,8 +361,43 @@ class OpenArmXCSVCircle(Node):
         self.joint_state_received_at = time.monotonic()
 
     def servo_status_callback(self, msg):
-        self.servo_status = int(msg.data)
+        self.servo_status = int(msg.code)
+        self.servo_status_message = str(msg.message)
         self.servo_status_received_at = time.monotonic()
+
+    def check_servo_status(self, max_age=0.5):
+        """Reject stale, unknown, or halted MoveIt Servo states."""
+        if self.servo_status is None or self.servo_status_received_at is None:
+            raise RuntimeError("No MoveIt Servo status received")
+
+        age = time.monotonic() - self.servo_status_received_at
+        if age > max_age:
+            raise RuntimeError(f"Stale MoveIt Servo status: {age:.3f}s")
+
+        labels = {
+            -1: "INVALID",
+            0: "NO_WARNING",
+            1: "DECELERATE_FOR_APPROACHING_SINGULARITY",
+            2: "HALT_FOR_SINGULARITY",
+            3: "DECELERATE_FOR_LEAVING_SINGULARITY",
+            4: "DECELERATE_FOR_COLLISION",
+            5: "HALT_FOR_COLLISION",
+            6: "JOINT_BOUND",
+        }
+        halt_codes = {-1, 2, 5, 6}
+        code = int(self.servo_status)
+        label = labels.get(code, f"UNKNOWN({code})")
+
+        if code not in labels:
+            raise RuntimeError(
+                f"Unknown MoveIt Servo status code {code}; refusing to continue"
+            )
+        if code in halt_codes:
+            raise RuntimeError(
+                f"MoveIt Servo entered halt/error state {label}: "
+                f"{self.servo_status_message}"
+            )
+        return code
 
     # ========================================================
     # ROS spinning
@@ -1337,18 +1373,36 @@ class OpenArmXCSVCircle(Node):
 
         self.check_joint_state()
 
-        self.call_trigger(
-            self.start_servo_client,
-            "/servo_node/start_servo"
-        )
-
-        start_time = time.monotonic()
         period = 1.0 / self.servo_rate
-
         success = False
 
         try:
+            # Capture the time before starting so an old status message cannot
+            # be mistaken for confirmation that Servo is active.
+            servo_start_request_time = time.monotonic()
+            self.call_trigger(
+                self.start_servo_client,
+                "/servo_node/start_servo"
+            )
+
+            status_deadline = time.monotonic() + 2.0
             while rclpy.ok():
+                received_at = self.servo_status_received_at
+                if (
+                    received_at is not None
+                    and received_at >= servo_start_request_time
+                ):
+                    self.check_servo_status()
+                    break
+                if time.monotonic() >= status_deadline:
+                    raise RuntimeError(
+                        "Timed out waiting for a fresh MoveIt Servo status after start"
+                    )
+                self.spin_wait(0.02)
+
+            start_time = time.monotonic()
+            while rclpy.ok():
+                self.check_servo_status()
                 elapsed = time.monotonic() - start_time
 
                 if elapsed > self.max_correction_time:
