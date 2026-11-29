@@ -51,5 +51,9 @@
     ],
     "ik_constraint_tolerance_rad": 0.35,
     "cartesian_position_tolerance_m": 0.005,
-    "cartesian_orientation_tolerance_rad": 0.05235987755982989
+    "cartesian_orientation_tolerance_rad": 0.05235987755982989,
+    "dry_run_joint_limit_margin_overrides": {
+        "openarmx_left_joint2": 0.05,
+        "openarmx_left_joint4": 0.05
+    }
 }
