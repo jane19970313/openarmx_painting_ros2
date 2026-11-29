@@ -7,14 +7,12 @@ OpenArmX V10 - MoveIt + Closed-loop MoveIt Servo CSV Player
 
 PURPOSE
 -------
-1. Load original 1_robot.csv.
+1. Load original 1_robot.csv; CSV timestamps are not used for playback speed.
 2. Read TCP pose from world -> openarmx_left_hand_tcp.
-3. Wait for TF callbacks before lookup.
-4. Plan the first waypoint of each group with collision-checked MoveIt pose planning.
-5. Plan the remaining waypoints inside each group using MoveIt Cartesian planning.
-6. Execute each MoveIt trajectory sequentially when --execute is enabled.
-7. Correct TCP pose using MoveIt Servo after MoveIt execution.
-8. Verify every waypoint.
+3. Use collision-checked MoveIt planning only to enter each group.
+4. Densify each group's geometry with fixed spatial/orientation increments.
+5. Follow the entire group continuously with MoveIt Servo under speed limits.
+6. Use TCP feedback to correct tracking error without Cartesian replanning.
 
 TARGET TOLERANCE
 ----------------
@@ -52,7 +50,6 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPo
 
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import Constraints, PositionConstraint, OrientationConstraint, BoundingVolume
-from moveit_msgs.srv import GetCartesianPath
 from shape_msgs.msg import SolidPrimitive
 
 
@@ -395,11 +392,6 @@ class OpenArmXCSVCircle(Node):
         )
 
         # Services
-        self.cartesian_client = self.create_client(
-            GetCartesianPath,
-            "/compute_cartesian_path"
-        )
-
         self.pause_servo_client = self.create_client(
             SetBool,
             "/servo_node/pause_servo"
@@ -1126,10 +1118,10 @@ class OpenArmXCSVCircle(Node):
         self.actual_path_pub.publish(markers)
 
     # ========================================================
-    # Cartesian planning
+    # MoveIt group-entry planning
     # ========================================================
 
-    def _make_limit_detour_poses(self, start_pose, target_pose):
+    def plan_moveit_pose(self, start_pose, target_pose):
         """Generate deterministic Cartesian via-points around the direct segment."""
         # Midpoint orientation uses a normalized quaternion blend.
         q0 = tuple(start_pose[3:7])
@@ -1258,115 +1250,6 @@ class OpenArmXCSVCircle(Node):
             "trajectory points"
         )
         return trajectory
-
-    def plan_cartesian_segment(self, target_pose):
-        if not self.cartesian_client.wait_for_service(
-            timeout_sec=10.0
-        ):
-            raise RuntimeError(
-                "/compute_cartesian_path unavailable"
-            )
-
-        start_pose = self.get_tcp_pose()
-        detours = self._make_limit_detour_poses(
-            start_pose, target_pose
-        )
-        candidates = [None] + detours
-        candidates = candidates[:self.limit_replan_attempts]
-
-        last_error = None
-
-        for attempt, via_pose in enumerate(candidates, start=1):
-            route_name = (
-                "DIRECT"
-                if via_pose is None
-                else f"DETOUR-{attempt - 1}"
-            )
-
-            try:
-                request = GetCartesianPath.Request()
-
-                request.header.frame_id = self.base_frame
-                request.header.stamp = self.get_clock().now().to_msg()
-
-                request.start_state.is_diff = True
-                request.group_name = self.group_name
-                request.link_name = self.tcp_link
-
-                request.max_step = self.cartesian_max_step
-                request.jump_threshold = 0.0
-                request.avoid_collisions = True
-
-                if via_pose is None:
-                    waypoint_poses = [target_pose]
-                else:
-                    waypoint_poses = [via_pose, target_pose]
-
-                request.waypoints = [
-                    self.pose_to_msg(pose).pose
-                    for pose in waypoint_poses
-                ]
-
-                self.get_logger().info(
-                    f"Cartesian route search {attempt}/"
-                    f"{len(candidates)}: {route_name}"
-                )
-
-                future = self.cartesian_client.call_async(request)
-                response = self.wait_future(
-                    future,
-                    30.0,
-                    f"Cartesian planning ({route_name})"
-                )
-
-                if response is None:
-                    raise RuntimeError(
-                        f"No Cartesian planning response ({route_name})"
-                    )
-
-                if response.error_code.val != 1:
-                    raise RuntimeError(
-                        f"Cartesian planning failed ({route_name}): "
-                        f"{response.error_code.val}"
-                    )
-
-                fraction = float(response.fraction)
-                self.get_logger().info(
-                    f"{route_name} Cartesian fraction: {fraction:.4f}"
-                )
-
-                if fraction < self.cartesian_min_fraction:
-                    raise RuntimeError(
-                        f"{route_name} path incomplete: {fraction:.4f}"
-                    )
-
-                trajectory = response.solution
-                self.validate_trajectory(trajectory)
-
-                self.get_logger().info(
-                    f"VALID ROUTE FOUND: {route_name} "
-                    f"(attempt {attempt}/{len(candidates)})"
-                )
-                return trajectory
-
-            except JointLimitMarginError as exc:
-                last_error = exc
-                self.get_logger().warning(
-                    f"{route_name} rejected by joint_limit_margin: {exc}"
-                )
-
-            except RuntimeError as exc:
-                last_error = exc
-                self.get_logger().warning(
-                    f"{route_name} unavailable; trying another route: {exc}"
-                )
-
-        raise RuntimeError(
-            "NO SAFE CARTESIAN ROUTE FOUND. "
-            f"All {len(candidates)} route attempts failed. "
-            "Robot motion was not started for this waypoint. "
-            f"Last error: {last_error}"
-        )
 
     # ========================================================
     # MoveIt execution
@@ -1781,8 +1664,14 @@ class OpenArmXCSVCircle(Node):
             progress = 0.0
             last_index = -1
             previous_time = time.monotonic()
+            last_progress_time = previous_time
             while rclpy.ok() and progress < total_length:
                 now = time.monotonic()
+                if now - last_progress_time > self.max_correction_time:
+                    raise RuntimeError(
+                        f"Group {group_id} Servo path stalled at "
+                        f"{progress:.4f}/{total_length:.4f}m"
+                    )
                 dt = clamp(now - previous_time, 0.001, 0.05)
                 previous_time = now
 
@@ -1843,10 +1732,19 @@ class OpenArmXCSVCircle(Node):
                 # letting the virtual target run away from the physical TCP.
                 if pe > 0.005:
                     desired_speed *= clamp(0.005 / pe, 0.15, 1.0)
-                if pe > 0.030:
+                if oe > self.orientation_tolerance:
+                    desired_speed *= clamp(
+                        self.orientation_tolerance / oe, 0.15, 1.0
+                    )
+                if pe > 0.030 or oe > math.radians(15.0):
                     desired_speed = 0.0
 
-                progress = min(total_length, progress + desired_speed * dt)
+                next_progress = min(
+                    total_length, progress + desired_speed * dt
+                )
+                if next_progress > progress + 1e-7:
+                    last_progress_time = now
+                progress = next_progress
 
                 linear_ff = tuple(
                     v * desired_speed * linear_ratio for v in tangent
@@ -1943,80 +1841,6 @@ class OpenArmXCSVCircle(Node):
             raise RuntimeError(
                 f"Could not settle at group {group_id} start pose"
             )
-
-    # ========================================================
-    # Waypoint processing
-    # ========================================================
-
-    def process_waypoint(
-        self,
-        waypoint,
-        group_id,
-        waypoint_index,
-        use_moveit_pose_planning=False
-    ):
-        target = waypoint["pose"]
-
-        self.get_logger().info(
-            "================================================"
-        )
-
-        self.get_logger().info(
-            f"Group: {group_id}, "
-            f"Waypoint: {waypoint_index}, "
-            f"CSV line: {waypoint['line']}"
-        )
-
-        actual = self.get_tcp_pose()
-
-        pe, oe, _, _ = pose_errors(target, actual)
-
-        self.get_logger().info(
-            f"Before MoveIt: "
-            f"{pe * 1000:.2f} mm, "
-            f"{math.degrees(oe):.2f} deg"
-        )
-
-        if use_moveit_pose_planning:
-            self.get_logger().info(
-                "GROUP TRANSFER: using collision-checked MoveIt pose planning"
-            )
-            trajectory = self.plan_moveit_pose(target)
-        else:
-            trajectory = self.plan_cartesian_segment(target)
-
-        self.execute_moveit_trajectory(trajectory)
-
-        if not self.execute_enabled:
-            return
-
-        corrected = self.servo_correct(target)
-
-        if not corrected:
-            raise RuntimeError(
-                "Servo failed to reach waypoint tolerance"
-            )
-
-        final_pose = self.get_tcp_pose()
-        self.record_actual_pose(final_pose, force=True)
-
-        pe, oe, _, _ = pose_errors(target, final_pose)
-
-        self.get_logger().info(
-            f"Waypoint final error: "
-            f"{pe * 1000:.2f} mm, "
-            f"{math.degrees(oe):.2f} deg"
-        )
-
-        if (
-            pe > self.position_tolerance
-            or
-            oe > self.orientation_tolerance
-        ):
-            raise RuntimeError(
-                "Waypoint final tolerance verification failed"
-            )
-
 
     # ========================================================
     # Execution preflight
