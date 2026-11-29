@@ -1449,38 +1449,22 @@ class OpenArmXCSVCircle(Node):
 
     def execute_moveit_trajectory(self, trajectory):
         if not self.execute_enabled:
-            self.get_logger().warning(
-                "DRY RUN: MoveIt execution skipped"
-            )
+            self.get_logger().warning("DRY RUN: MoveIt execution skipped")
             return
-
-        if not self.execute_client.wait_for_server(
-            timeout_sec=10.0
-        ):
-            raise RuntimeError(
-                "/execute_trajectory unavailable"
-            )
-
+        if not self.execute_client.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("/execute_trajectory unavailable")
         if self.stop_requested:
             raise StopRequested("Stop requested before MoveIt trajectory submission")
 
         goal = ExecuteTrajectory.Goal()
-
-        # ROS 2 Humble installed API:
-        # assign trajectory only. Do not assign trajectory_start.
         goal.trajectory = trajectory
-
         future = self.execute_client.send_goal_async(goal)
-
-        # Wait for the goal response even if STOP is pressed during this
-        # short handshake, so that an accepted goal can be canceled explicitly.
         start = time.monotonic()
         while rclpy.ok() and not future.done():
             if time.monotonic() - start > 10.0:
                 raise RuntimeError("Timeout waiting for ExecuteTrajectory goal response")
             rclpy.spin_once(self, timeout_sec=0.02)
             self._sample_actual_pose_nonblocking()
-
         if not future.done():
             raise RuntimeError("ROS shutdown while waiting for ExecuteTrajectory goal response")
 
@@ -1492,57 +1476,49 @@ class OpenArmXCSVCircle(Node):
 
         self.active_execute_goal = goal_handle
         result_future = goal_handle.get_result_async()
-        cancel_requested = False
         result_start = time.monotonic()
-
+        cancel_requested = False
+        execution_timed_out = False
         try:
             while rclpy.ok() and not result_future.done():
-                if self.stop_requested and not cancel_requested:
-                    self.get_logger().warning(
-                        "STOP & HOLD: canceling the active MoveIt ExecuteTrajectory goal"
+                should_cancel = self.stop_requested or (
+                    not cancel_requested and time.monotonic() - result_start > 120.0
+                )
+                if should_cancel and not cancel_requested:
+                    execution_timed_out = not self.stop_requested
+                    reason = "STOP & HOLD" if self.stop_requested else "execution timeout"
+                    self.get_logger().error(
+                        f"{reason}: requesting cancellation of active MoveIt trajectory"
                     )
                     cancel_future = goal_handle.cancel_goal_async()
                     cancel_start = time.monotonic()
-
                     while rclpy.ok() and not cancel_future.done():
                         if time.monotonic() - cancel_start > 5.0:
-                            raise RuntimeError(
-                                "Timed out waiting for MoveIt trajectory cancellation response"
-                            )
+                            break
                         rclpy.spin_once(self, timeout_sec=0.02)
                         self._sample_actual_pose_nonblocking()
-
-                    cancel_response = cancel_future.result()
-                    if not cancel_response.goals_canceling:
-                        self.get_logger().error(
-                            "MoveIt has not acknowledged cancellation yet; retrying"
-                        )
-                        # Keep the player alive and retry. Never exit while the
-                        # controller may still be following the active trajectory.
-                        self.spin_wait(0.1)
+                    if cancel_future.done():
+                        cancel_response = cancel_future.result()
+                        if cancel_response and cancel_response.goals_canceling:
+                            cancel_requested = True
+                            self.get_logger().warning(
+                                "MoveIt acknowledged cancellation; waiting for terminal action result"
+                            )
+                        else:
+                            self.get_logger().error("MoveIt did not acknowledge cancellation; retrying")
+                    else:
+                        self.get_logger().error("Cancellation response timed out; retrying")
+                    if not cancel_requested:
+                        self.spin_wait(0.2)
                         continue
 
-                    self.get_logger().warning(
-                        "MoveIt accepted trajectory cancellation; waiting for controller stop"
-                    )
-                    cancel_requested = True
-                    result_start = time.monotonic()
-
-                # Before cancellation, bound a normally executing trajectory.
-                # After cancellation is accepted, keep waiting for the action
-                # result rather than killing this client while the controller
-                # may still be decelerating/stopping.
-                if not cancel_requested and time.monotonic() - result_start > 120.0:
-                    raise RuntimeError(
-                        "Timeout waiting for MoveIt execution result"
-                    )
-
+                # After cancellation acknowledgement, wait for terminal action result.
+                # Never advance or return while the controller may still be executing.
                 rclpy.spin_once(self, timeout_sec=0.02)
                 self._sample_actual_pose_nonblocking()
 
             if not result_future.done():
                 raise RuntimeError("ROS shutdown while waiting for MoveIt execution result")
-
             wrapped_result = result_future.result()
         finally:
             self.active_execute_goal = None
@@ -1556,21 +1532,20 @@ class OpenArmXCSVCircle(Node):
                     f"z={stopped_pose[2]:.6f}"
                 )
             except Exception as exc:
-                self.get_logger().error(
-                    f"Could not read TCP pose after stop: {exc}"
-                )
-            self.get_logger().warning(
-                "MoveIt trajectory cancellation finished; CSV playback will not advance to another waypoint"
+                self.get_logger().error(f"Could not read TCP pose after stop: {exc}")
+            raise StopRequested(
+                "MoveIt cancellation reached a terminal action result; playback stopped"
             )
-            raise StopRequested("CSV playback stopped by operator")
-
+        if execution_timed_out:
+            raise RuntimeError(
+                "MoveIt execution exceeded 120 seconds; cancellation reached a "
+                "terminal action result and playback was aborted"
+            )
         if wrapped_result is None:
             raise RuntimeError("MoveIt returned no result")
-
         error_code = wrapped_result.result.error_code.val
         if error_code != 1:
             raise RuntimeError(f"MoveIt execution error: {error_code}")
-
         self.get_logger().info("MoveIt trajectory execution completed")
 
     # ========================================================
@@ -1692,6 +1667,17 @@ class OpenArmXCSVCircle(Node):
                 self.start_servo_client,
                 "/servo_node/start_servo"
             )
+            status_wait_start = time.monotonic()
+            while rclpy.ok():
+                if self.servo_status_received_at is not None:
+                    self.check_servo_status()
+                    break
+                if time.monotonic() - status_wait_start > 2.0:
+                    raise RuntimeError(
+                        "Timed out waiting for a fresh MoveIt Servo status after start"
+                    )
+                self.spin_wait(0.02)
+
             while rclpy.ok():
                 if self.stop_requested:
                     raise StopRequested("STOP & HOLD requested during Servo correction")
@@ -1703,6 +1689,7 @@ class OpenArmXCSVCircle(Node):
                     )
 
                 self.check_joint_state()
+                self.check_servo_status()
 
                 actual_pose = self.get_tcp_pose()
 
