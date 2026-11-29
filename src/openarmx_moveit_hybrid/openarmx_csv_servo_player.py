@@ -987,6 +987,17 @@ class OpenArmXCSVCircle(Node):
             ) <= 1e-4
             for name in self.joint_names
         )
+        start_config = {
+            name: self.joint_position_to_config(name, measured_start[name])
+            for name in self.joint_names
+        }
+        escaped_to_safe_band = {}
+        previous_config = dict(start_config)
+        for name in self.joint_names:
+            _, _, safe_low, safe_high = self.effective_joint_bounds(name)
+            escaped_to_safe_band[name] = (
+                safe_low - 1e-6 <= start_config[name] <= safe_high + 1e-6
+            )
 
         for point_index, point in enumerate(trajectory.points):
             if len(point.positions) != len(names):
@@ -1010,22 +1021,44 @@ class OpenArmXCSVCircle(Node):
                     )
                     continue
 
-                # Exempt only point 0, and only when it exactly represents the
-                # latest measured robot state. Every actual Cartesian sample is
-                # still checked against the full safety margin.
+                # Exempt point 0 only when it is the measured start state.
+                # If the robot starts outside the margin but inside physical
+                # limits, allow a monotonic escape toward the safe band. Once
+                # inside, every subsequent Cartesian sample must stay inside.
                 is_measured_start_point = point_index == 0 and first_is_measured_start
-                if not is_measured_start_point and (
-                    config_position < safe_low - 1e-6
-                    or config_position > safe_high + 1e-6
-                ):
-                    violations.append(
-                        f"{name}: Cartesian path sample {point_index}={config_position:.5f} "
-                        f"outside safe range [{safe_low:.5f}, {safe_high:.5f}]"
-                    )
-
-                # Track Cartesian samples only; do not include the measured
-                # initial state in min/max telemetry.
                 if not is_measured_start_point:
+                    if not escaped_to_safe_band[name]:
+                        start_value = start_config[name]
+                        previous_value = previous_config[name]
+                        if start_value < safe_low:
+                            if config_position < previous_value - 1e-6:
+                                violations.append(
+                                    f"{name}: Cartesian sample {point_index} moves "
+                                    f"farther toward lower limit ({config_position:.5f})"
+                                )
+                            elif config_position >= safe_low - 1e-6:
+                                escaped_to_safe_band[name] = True
+                        elif start_value > safe_high:
+                            if config_position > previous_value + 1e-6:
+                                violations.append(
+                                    f"{name}: Cartesian sample {point_index} moves "
+                                    f"farther toward upper limit ({config_position:.5f})"
+                                )
+                            elif config_position <= safe_high + 1e-6:
+                                escaped_to_safe_band[name] = True
+                        else:
+                            escaped_to_safe_band[name] = True
+
+                    if escaped_to_safe_band[name] and (
+                        config_position < safe_low - 1e-6
+                        or config_position > safe_high + 1e-6
+                    ):
+                        violations.append(
+                            f"{name}: Cartesian path sample {point_index}={config_position:.5f} "
+                            f"outside safe range [{safe_low:.5f}, {safe_high:.5f}]"
+                        )
+
+                    previous_config[name] = config_position
                     joint_min[name] = min(joint_min[name], config_position)
                     joint_max[name] = max(joint_max[name], config_position)
 
@@ -1434,8 +1467,12 @@ class OpenArmXCSVCircle(Node):
                 )
                 j4_constraint = JointConstraint()
                 j4_constraint.joint_name = "openarmx_left_joint4"
-                j4_constraint.position = 0.5 * (j4_safe_low + j4_safe_high)
-                j4_constraint.tolerance_below = j4_constraint.position - j4_safe_low
+                # The measured start may be at the physical zero endpoint.
+                # Permit that start while preventing joint 4 from approaching
+                # the upper endpoint; the validator requires monotonic escape
+                # into the full [safe_low, safe_high] band.
+                j4_constraint.position = 0.5 * (j4_low + j4_safe_high)
+                j4_constraint.tolerance_below = j4_constraint.position - j4_low
                 j4_constraint.tolerance_above = j4_safe_high - j4_constraint.position
                 j4_constraint.weight = 1.0
                 request.path_constraints = Constraints()
