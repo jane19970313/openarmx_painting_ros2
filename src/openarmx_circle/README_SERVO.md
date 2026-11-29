@@ -77,3 +77,53 @@ python3 openarmx_csv_tcp_servo.py --ros-args \
   CSV geometry and inspect the measured TCP trace.
 - Servo safety scaling can reduce actual speed. Therefore the requested
   tangential speed is a target, not a guarantee of physical speed.
+
+## Left-arm-only test setup
+
+The left-only bringup keeps the bimanual robot geometry in the URDF/SRDF so
+the left arm retains the correct body-mounted frame. The right arm's
+ros2_control interface is switched to `mock_components/GenericSystem` and
+no right-arm trajectory or gripper controller is spawned. In real-hardware
+mode, only the left arm loads the OpenArmX CAN hardware plugin.
+
+From the repository root, rebuild after pulling the changes:
+
+```bash
+colcon build --symlink-install
+source install/local_setup.bash
+```
+
+Start simulation (fake hardware on both arms, but only the left arm has
+controllers):
+
+```bash
+bash src/openarmx_ros2/openarmx_bimanual_moveit_config/run_left_arm_sim.sh
+```
+
+Start real hardware (left arm only; CAN1 must already be configured and UP):
+
+```bash
+bash src/openarmx_ros2/openarmx_bimanual_moveit_config/run_left_arm_real.sh
+```
+
+After either bringup is running, start the left Servo node in another
+terminal:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source <workspace>/install/local_setup.bash
+ros2 launch openarmx_bimanual_moveit_config servo_left.launch.py
+```
+
+Then run the CSV tracker from the repository root:
+
+```bash
+python3 src/openarmx_circle/openarmx_csv_tcp_servo.py --ros-args -p path_speed:=0.005
+```
+
+The real-hardware launch keeps the existing motor-angle startup check enabled.
+That driver API currently reads status from both CAN channels, but the
+right-arm ros2_control hardware plugin is mocked and no right-arm motion
+controller is spawned. If the right CAN device is physically disconnected,
+do not bypass the startup check casually; first confirm the left-arm-only
+motor-status check supported by the installed `openarmx_arm_driver` version.
