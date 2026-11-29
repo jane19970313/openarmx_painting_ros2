@@ -2057,16 +2057,21 @@ class OpenArmXCSVCircle(Node):
         success = False
 
         try:
+            servo_start_request_time = time.monotonic()
             self.call_trigger(
                 self.start_servo_client,
                 "/servo_node/start_servo"
             )
-            status_wait_start = time.monotonic()
+            status_deadline = time.monotonic() + 2.0
             while rclpy.ok():
-                if self.servo_status_received_at is not None:
+                received_at = self.servo_status_received_at
+                if (
+                    received_at is not None
+                    and received_at >= servo_start_request_time
+                ):
                     self.check_servo_status()
                     break
-                if time.monotonic() - status_wait_start > 2.0:
+                if time.monotonic() >= status_deadline:
                     raise RuntimeError(
                         "Timed out waiting for a fresh MoveIt Servo status after start"
                     )
