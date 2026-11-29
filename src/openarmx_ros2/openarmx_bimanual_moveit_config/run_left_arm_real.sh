@@ -18,10 +18,16 @@ echo " Left arm: real CAN hardware"
 echo " Right arm: mock ros2_control hardware; no commands"
 echo "=================================================="
 
+# ROS setup scripts may reference unset variables; keep nounset disabled
+# only while sourcing them. errexit and pipefail remain enabled.
+set +u
 source /opt/ros/jazzy/setup.bash
 if [[ -n "$WORKSPACE_ROOT" ]]; then
   source "$WORKSPACE_ROOT/install/local_setup.bash"
-else
+fi
+set -u
+
+if [[ -z "$WORKSPACE_ROOT" ]]; then
   echo "[INFO] No ancestor install/local_setup.bash found; using the ROS environment already available."
   if ! ros2 pkg prefix openarmx_bimanual_moveit_config >/dev/null 2>&1; then
     echo "[ERROR] openarmx_bimanual_moveit_config is not in the ROS package path."
