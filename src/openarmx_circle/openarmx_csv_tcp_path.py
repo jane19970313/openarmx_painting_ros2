@@ -560,10 +560,120 @@ class OpenArmXCSVCircle(Node):
         return trajectory
 
     # ------------------------------------------------------
+    # Live TCP tracking diagnostics
+    # ------------------------------------------------------
+
+    def get_tcp_pose_once(self):
+        """Read the latest measured TCP pose from TF without waiting for stability."""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.tcp_link, Time()
+            )
+            return self.transform_to_pose(transform)
+        except (
+            tf2_ros.LookupException,
+            tf2_ros.ConnectivityException,
+            tf2_ros.ExtrapolationException,
+        ):
+            return None
+
+    @staticmethod
+    def closest_point_on_tcp_path(actual_pose, reference_waypoints):
+        """Project the measured TCP position onto the closest path segment."""
+        if not reference_waypoints:
+            return None
+
+        actual = actual_pose.position
+        if len(reference_waypoints) == 1:
+            return reference_waypoints[0]
+
+        best_distance_sq = float('inf')
+        best_point = None
+
+        for start, end in zip(reference_waypoints[:-1], reference_waypoints[1:]):
+            a = start.position
+            b = end.position
+            vx = b.x - a.x
+            vy = b.y - a.y
+            vz = b.z - a.z
+            length_sq = vx*vx + vy*vy + vz*vz
+
+            if length_sq < 1e-16:
+                ratio = 0.0
+            else:
+                ratio = (
+                    (actual.x - a.x) * vx +
+                    (actual.y - a.y) * vy +
+                    (actual.z - a.z) * vz
+                ) / length_sq
+                ratio = max(0.0, min(1.0, ratio))
+
+            point = Pose()
+            point.position.x = a.x + ratio * vx
+            point.position.y = a.y + ratio * vy
+            point.position.z = a.z + ratio * vz
+
+            # Keep the start orientation for this segment; position tracking
+            # error is the primary live diagnostic.
+            point.orientation = start.orientation
+
+            dx = actual.x - point.position.x
+            dy = actual.y - point.position.y
+            dz = actual.z - point.position.z
+            distance_sq = dx*dx + dy*dy + dz*dz
+
+            if distance_sq < best_distance_sq:
+                best_distance_sq = distance_sq
+                best_point = point
+
+        return best_point
+
+    def log_tcp_tracking(self, label, reference_waypoints, elapsed):
+        actual_pose = self.get_tcp_pose_once()
+        if actual_pose is None:
+            self.get_logger().warning(
+                f'[{label}] t={elapsed:.2f}s TCP TF unavailable; '
+                'cannot calculate live position error.'
+            )
+            return
+
+        reference_pose = self.closest_point_on_tcp_path(
+            actual_pose, reference_waypoints
+        )
+        if reference_pose is None:
+            self.get_logger().warning(
+                f'[{label}] t={elapsed:.2f}s no TCP reference path supplied.'
+            )
+            return
+
+        ax = actual_pose.position.x
+        ay = actual_pose.position.y
+        az = actual_pose.position.z
+        rx = reference_pose.position.x
+        ry = reference_pose.position.y
+        rz = reference_pose.position.z
+
+        dx = ax - rx
+        dy = ay - ry
+        dz = az - rz
+        error_mm = math.sqrt(dx*dx + dy*dy + dz*dz) * 1000.0
+
+        self.get_logger().info(
+            f'[{label}] t={elapsed:.2f}s '
+            f'ACTUAL TCP=({ax:.4f}, {ay:.4f}, {az:.4f}) m | '
+            f'REF TCP=({rx:.4f}, {ry:.4f}, {rz:.4f}) m | '
+            f'ERROR=({dx*1000.0:+.1f}, {dy*1000.0:+.1f}, '
+            f'{dz*1000.0:+.1f}) mm | '
+            f'POSITION ERROR={error_mm:.1f} mm'
+        )
+
+    # ------------------------------------------------------
     # Execute trajectory
     # ------------------------------------------------------
 
-    def execute_trajectory(self, trajectory, label):
+    def execute_trajectory(
+        self, trajectory, label, reference_waypoints=None
+    ):
         self.get_logger().info(f'Executing trajectory: {label}')
 
         if not self.execute_client.wait_for_server(timeout_sec=10.0):
@@ -589,11 +699,36 @@ class OpenArmXCSVCircle(Node):
             return False
 
         result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(
-            self, result_future, timeout_sec=180.0
-        )
+
+        # Monitor measured TCP pose while the controller is executing.
+        # 0.2 s interval = 5 Hz log rate.
+        if reference_waypoints is None:
+            reference_waypoints = []
+
+        execution_start = time.monotonic()
+        next_log_time = execution_start
+        execution_deadline = execution_start + 180.0
+
+        while rclpy.ok() and not result_future.done():
+            now = time.monotonic()
+            if now >= execution_deadline:
+                self.get_logger().error(f'{label}: execution timed out.')
+                return False
+
+            rclpy.spin_once(self, timeout_sec=0.05)
+            now = time.monotonic()
+
+            if now >= next_log_time:
+                elapsed = now - execution_start
+                self.log_tcp_tracking(
+                    label, reference_waypoints, elapsed
+                )
+                next_log_time = now + 0.2
+
         if not result_future.done():
-            self.get_logger().error(f'{label}: execution timed out.')
+            self.get_logger().error(
+                f'{label}: execution interrupted before result was received.'
+            )
             return False
 
         result = result_future.result().result
@@ -610,7 +745,9 @@ class OpenArmXCSVCircle(Node):
         trajectory = self.compute_pose_goal_plan(target_pose, label)
         if trajectory is None:
             return False
-        return self.execute_trajectory(trajectory, label)
+        return self.execute_trajectory(
+            trajectory, label, reference_waypoints=[target_pose]
+        )
 
     # ------------------------------------------------------
     # Verify actual TCP pose
@@ -805,7 +942,9 @@ class OpenArmXCSVCircle(Node):
                 return False
 
             if not self.execute_trajectory(
-                trajectory, f'Cartesian TCP group {group_id}'
+                trajectory,
+                f'Cartesian TCP group {group_id}',
+                reference_waypoints=waypoints,
             ):
                 self.get_logger().error(
                     f'Group {group_id}: execution failed.'
