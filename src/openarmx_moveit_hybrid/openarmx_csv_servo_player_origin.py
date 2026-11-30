@@ -436,22 +436,22 @@ class OpenArmXCSVCircle(Node):
         self.cnt = self.cnt + 1
         i = 0
         if self.cnt is 50:
-            self.get_logger().info("========================= JOINT STATE CHECK ============================")
-            for name in self.joint_names:
-                i = i + 1
-                low, high = self.joint_limits[name]
+            # self.get_logger().info("========================= JOINT STATE CHECK ============================")
+            # for name in self.joint_names:
+            #     i = i + 1
+            #     low, high = self.joint_limits[name]
 
-                # Keep the configured safety margin away from BOTH installed
-                # physical joint-limit ends.
-                safe_low = low + 0.08
-                safe_high = high - 0.08
+            #     # Keep the configured safety margin away from BOTH installed
+            #     # physical joint-limit ends.
+            #     safe_low = low + 0.08
+            #     safe_high = high - 0.08
 
-                self.get_logger().info(
-                    f"{name}: "
-                    f"min={(self.joint_state.position[i - 1] - safe_low):.5f}, "
-                    f"max={(safe_high - self.joint_state.position[i - 1]):.5f}, "
-                    f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
-                )
+            #     self.get_logger().info(
+            #         f"{name}: "
+            #         f"min={(self.joint_state.position[i - 1] - safe_low):.5f}, "
+            #         f"max={(safe_high - self.joint_state.position[i - 1]):.5f}, "
+            #         f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
+            #     )
             self.cnt = 0
 
     def servo_status_callback(self, msg):
