@@ -1,14 +1,16 @@
 Panels:
   - Class: rviz_common/Displays
-    Help Height: 138
+    Help Height: 0
     Name: Displays
     Property Tree Widget:
       Expanded:
         - /MotionPlanning1
         - /MotionPlanning1/Scene Robot1
         - /MotionPlanning1/Planning Request1
+        - /MotionPlanning1/Planned Path1
+        - /MarkerArray1
       Splitter Ratio: 0.5
-    Tree Height: 254
+    Tree Height: 140
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -68,6 +70,10 @@ Visualization Manager:
           Expand Link Details: false
           Expand Tree: false
           Link Tree Style: Links in Alphabetic Order
+          base_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_body_link0:
             Alpha: 1
             Show Axes: false
@@ -112,6 +118,10 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          openarmx_left_link4_ext:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_left_link5:
             Alpha: 1
             Show Axes: false
@@ -127,7 +137,7 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
-          openarmx_left_link8:
+          openarmx_left_link7_pico:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -175,6 +185,10 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          openarmx_right_link4_ext:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_right_link5:
             Alpha: 1
             Show Axes: false
@@ -190,7 +204,7 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
-          openarmx_right_link8:
+          openarmx_right_link7_pico:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -207,7 +221,7 @@ Visualization Manager:
         Robot Alpha: 0.5
         Robot Color: 150; 50; 150
         Show Robot Collision: false
-        Show Robot Visual: true
+        Show Robot Visual: false
         Show Trail: false
         State Display Time: 0.05 s
         Trail Step Size: 1
@@ -226,8 +240,8 @@ Visualization Manager:
         Goal State Color: 20; 93; 250
         Interactive Marker Size: 0
         Joint Violation Color: 255; 0; 255
-        Planning Group: upper_body
-        Query Goal State: true
+        Planning Group: left_arm
+        Query Goal State: false
         Query Start State: false
         Show Workspace: false
         Start State Alpha: 1
@@ -249,6 +263,10 @@ Visualization Manager:
           Expand Link Details: false
           Expand Tree: false
           Link Tree Style: Links in Alphabetic Order
+          base_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_body_link0:
             Alpha: 1
             Show Axes: false
@@ -293,6 +311,10 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          openarmx_left_link4_ext:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_left_link5:
             Alpha: 1
             Show Axes: false
@@ -308,7 +330,7 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
-          openarmx_left_link8:
+          openarmx_left_link7_pico:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -356,6 +378,10 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          openarmx_right_link4_ext:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           openarmx_right_link5:
             Alpha: 1
             Show Axes: false
@@ -371,7 +397,7 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
-          openarmx_right_link8:
+          openarmx_right_link7_pico:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -389,6 +415,23 @@ Visualization Manager:
         Show Robot Visual: true
       Value: true
       Velocity_Scaling_Factor: 0.1
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        paint_path_1: true
+        paint_path_2: true
+        paint_path_3: true
+        tcp_orientation_1: true
+        tcp_orientation_2: true
+        tcp_orientation_3: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /paint_visualization
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
@@ -407,7 +450,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.3624029159545898
+      Distance: 3.011838912963867
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -422,16 +465,35 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.31999996304512024
+      Pitch: 0.20500001311302185
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.16200032830238342
-    Saved: ~
+      Yaw: 0.37200024724006653
+    Saved:
+      - Class: rviz_default_plugins/Orbit
+        Distance: 3.011838912963867
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Focal Point:
+          X: -0.05883333832025528
+          Y: 0.2625991404056549
+          Z: 0.3334124982357025
+        Focal Shape Fixed Size: true
+        Focal Shape Size: 0.05000000074505806
+        Invert Z Axis: false
+        Name: Orbit
+        Near Clip Distance: 0.009999999776482582
+        Pitch: 0.20500001311302185
+        Target Frame: world
+        Value: Orbit (rviz_default_plugins)
+        Yaw: 0.37200024724006653
 Window Geometry:
   Displays:
     collapsed: false
-  Width: 1280
-  Height: 720
+  Height: 896
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -440,8 +502,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd00000001000000000000036a000006f0fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000007000fffffffb000000100044006900730070006c0061007900730100000069000001ec0000017800fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e006701000002610000036f0000028e00fffffffb0000000800480065006c0070000000029a0000006e000000cf00fffffffb0000000a0056006900650077007301000005dc0000017d0000012300ffffff0000096a000006f000000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000001000000000000036a00000322fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000004400fffffffb000000100044006900730070006c006100790073010000003f000000cc000000cc00fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000111000001a10000019600fffffffb0000000800480065006c0070000000029a0000006e0000006f00fffffffb0000000a0056006900650077007301000002b8000000a9000000a900ffffff000001900000032200000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  X: 0
-  Y: 64
+  Width: 1280
+  X: 66
+  Y: 32

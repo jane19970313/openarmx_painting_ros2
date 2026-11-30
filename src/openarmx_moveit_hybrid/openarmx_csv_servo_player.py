@@ -48,12 +48,13 @@ from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from moveit_msgs.msg import ServoStatus, Constraints, JointConstraint, RobotState
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath, GetPositionIK
+from moveit_msgs.srv import ServoCommandType
 
 
 # V10 config coordinates -> generated URDF coordinates: q_urdf = reflect*q_config + offset.
@@ -412,14 +413,16 @@ class OpenArmXCSVCircle(Node):
             "/compute_ik"
         )
 
-        self.start_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/start_servo"
+        self.pause_servo_client = self.create_client(
+            SetBool,
+            "/servo_node/pause_servo"
         )
 
-        self.stop_servo_client = self.create_client(
-            Trigger,
-            "/servo_node/stop_servo"
+        # MoveIt Servo starts with CommandType::UNSET in ROS 2 Jazzy.
+        # This player publishes TwistStamped, so select TWIST before playback.
+        self.servo_command_type_client = self.create_client(
+            ServoCommandType,
+            "/servo_node/switch_command_type"
         )
 
         self.config_reload_service = self.create_service(
@@ -1197,7 +1200,7 @@ class OpenArmXCSVCircle(Node):
                     ))
 
                     timestamp = float(row["t"])
-                    group_id = str(row["group_id"])
+                    group_id = str(row["group_id"]).strip()
 
                 except Exception as exc:
                     raise RuntimeError(
@@ -1208,6 +1211,16 @@ class OpenArmXCSVCircle(Node):
                     x, y, z,
                     q[0], q[1], q[2], q[3]
                 )
+
+                if not math.isfinite(timestamp):
+                    raise RuntimeError(
+                        f"Invalid timestamp at line {line_number}"
+                    )
+
+                if not group_id:
+                    raise RuntimeError(
+                        f"Empty group_id at line {line_number}"
+                    )
 
                 if not all(math.isfinite(v) for v in pose):
                     raise RuntimeError(
@@ -1472,30 +1485,67 @@ class OpenArmXCSVCircle(Node):
         return candidates
 
     def _make_ik_seed_candidates(self, start_positions):
-        """Create distinct RobotState seeds using V10-config joint offsets."""
+        """Create combined redundant-joint seeds in V10-config coordinates.
+
+        Vary all configured candidate joints together. Independent one-joint
+        perturbations can miss a valid IK branch when multiple redundant joints
+        must move simultaneously to satisfy their safe bands.
+        """
         candidates = [("SEED-START", dict(start_positions))]
-        seen = []
+        candidate_values = {}
+
         for joint_name in self.ik_candidate_joints:
             current = self.joint_position_to_config(
                 joint_name, start_positions[joint_name]
             )
             _, _, safe_low, safe_high = self.effective_joint_bounds(joint_name)
-            reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
-                joint_name, (1.0, 0.0)
-            )
+            values = []
             for delta in self.ik_candidate_offsets_rad:
                 target = clamp(current + delta, safe_low, safe_high)
-                if abs(target - current) < 1e-4 or any(
-                    name == joint_name and abs(value - target) < 1e-4
-                    for name, value in seen
-                ):
-                    continue
-                seen.append((joint_name, target))
-                seed = dict(start_positions)
+                if not any(abs(target - value) < 1e-4 for value in values):
+                    values.append(target)
+            if not values:
+                raise RuntimeError(
+                    f"No IK seed values generated for {joint_name}"
+                )
+            candidate_values[joint_name] = values
+
+        # Deterministic Cartesian product without an additional dependency.
+        combinations = [{}]
+        for joint_name in self.ik_candidate_joints:
+            expanded = []
+            for partial in combinations:
+                for value in candidate_values[joint_name]:
+                    item = dict(partial)
+                    item[joint_name] = value
+                    expanded.append(item)
+            combinations = expanded
+
+        seen = set()
+        for values in combinations:
+            seed = dict(start_positions)
+            labels = []
+            for joint_name, target in values.items():
+                reflect, offset = JOINT_LIMIT_COORDINATE_TRANSFORMS.get(
+                    joint_name, (1.0, 0.0)
+                )
                 seed[joint_name] = reflect * target + offset
-                candidates.append((
-                    f"SEED-{joint_name}={target:.3f}(config)", seed
-                ))
+                labels.append(f"{joint_name}={target:.3f}")
+            signature = tuple(
+                round(float(seed[name]), 6) for name in self.joint_names
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            candidates.append((
+                "SEED-COMBINED-" + ",".join(labels), seed
+            ))
+
+        self.get_logger().info(
+            "Generated combined IK seeds: "
+            f"{len(candidates)} total "
+            f"(including start; candidate joints={self.ik_candidate_joints})"
+        )
         return candidates
 
     def _robot_state_from_joint_positions(self, positions):
@@ -1777,123 +1827,130 @@ class OpenArmXCSVCircle(Node):
         if not self.execute_enabled:
             self.get_logger().warning("DRY RUN: MoveIt execution skipped")
             return
-        if not self.execute_client.wait_for_server(timeout_sec=10.0):
-            raise RuntimeError("/execute_trajectory unavailable")
-        if self.stop_requested:
-            raise StopRequested("Stop requested before MoveIt trajectory submission")
 
-        goal = ExecuteTrajectory.Goal()
-        goal.trajectory = trajectory
-        future = self.execute_client.send_goal_async(goal)
-        start = time.monotonic()
-        goal_response_timed_out = False
-        while rclpy.ok() and not future.done():
-            if time.monotonic() - start > 10.0 and not goal_response_timed_out:
-                goal_response_timed_out = True
-                self.get_logger().error(
-                    "Timed out waiting for ExecuteTrajectory goal response; "
-                    "continuing to wait so an accepted goal can be canceled safely"
-                )
-            rclpy.spin_once(self, timeout_sec=0.02)
-            self._sample_actual_pose_nonblocking()
-        if not future.done():
-            raise RuntimeError("ROS shutdown while waiting for ExecuteTrajectory goal response")
-
-        goal_handle = future.result()
-        if goal_handle is None or not goal_handle.accepted:
-            if self.stop_requested:
-                raise StopRequested("Stop requested before MoveIt accepted the trajectory")
-            raise RuntimeError("MoveIt rejected trajectory")
-
-        self.active_execute_goal = goal_handle
-        result_future = goal_handle.get_result_async()
-        result_start = time.monotonic()
-        cancel_requested = False
-        execution_timed_out = False
+        # Pause Servo while MoveIt owns the trajectory controller.
+        self.set_servo_paused(True)
         try:
-            while rclpy.ok() and not result_future.done():
-                should_cancel = (
-                    self.stop_requested
-                    or goal_response_timed_out
-                    or (
-                        not cancel_requested
-                        and time.monotonic() - result_start > 120.0
+            if not self.execute_client.wait_for_server(timeout_sec=10.0):
+                raise RuntimeError("/execute_trajectory unavailable")
+            if self.stop_requested:
+                raise StopRequested("Stop requested before MoveIt trajectory submission")
+    
+            goal = ExecuteTrajectory.Goal()
+            goal.trajectory = trajectory
+            future = self.execute_client.send_goal_async(goal)
+            start = time.monotonic()
+            goal_response_timed_out = False
+            while rclpy.ok() and not future.done():
+                if time.monotonic() - start > 10.0 and not goal_response_timed_out:
+                    goal_response_timed_out = True
+                    self.get_logger().error(
+                        "Timed out waiting for ExecuteTrajectory goal response; "
+                        "continuing to wait so an accepted goal can be canceled safely"
                     )
-                )
-                if should_cancel and not cancel_requested:
-                    execution_timed_out = (
-                        goal_response_timed_out
+                rclpy.spin_once(self, timeout_sec=0.02)
+                self._sample_actual_pose_nonblocking()
+            if not future.done():
+                raise RuntimeError("ROS shutdown while waiting for ExecuteTrajectory goal response")
+    
+            goal_handle = future.result()
+            if goal_handle is None or not goal_handle.accepted:
+                if self.stop_requested:
+                    raise StopRequested("Stop requested before MoveIt accepted the trajectory")
+                raise RuntimeError("MoveIt rejected trajectory")
+    
+            self.active_execute_goal = goal_handle
+            result_future = goal_handle.get_result_async()
+            result_start = time.monotonic()
+            cancel_requested = False
+            execution_timed_out = False
+            try:
+                while rclpy.ok() and not result_future.done():
+                    should_cancel = (
+                        self.stop_requested
+                        or goal_response_timed_out
                         or (
-                            not self.stop_requested
+                            not cancel_requested
                             and time.monotonic() - result_start > 120.0
                         )
                     )
-                    if self.stop_requested:
-                        reason = "STOP & HOLD"
-                    elif goal_response_timed_out:
-                        reason = "goal response timeout"
-                    else:
-                        reason = "execution timeout"
-                    self.get_logger().error(
-                        f"{reason}: requesting cancellation of active MoveIt trajectory"
-                    )
-                    cancel_future = goal_handle.cancel_goal_async()
-                    cancel_start = time.monotonic()
-                    while rclpy.ok() and not cancel_future.done():
-                        if time.monotonic() - cancel_start > 5.0:
-                            break
-                        rclpy.spin_once(self, timeout_sec=0.02)
-                        self._sample_actual_pose_nonblocking()
-                    if cancel_future.done():
-                        cancel_response = cancel_future.result()
-                        if cancel_response and cancel_response.goals_canceling:
-                            cancel_requested = True
-                            self.get_logger().warning(
-                                "MoveIt acknowledged cancellation; waiting for terminal action result"
+                    if should_cancel and not cancel_requested:
+                        execution_timed_out = (
+                            goal_response_timed_out
+                            or (
+                                not self.stop_requested
+                                and time.monotonic() - result_start > 120.0
                             )
+                        )
+                        if self.stop_requested:
+                            reason = "STOP & HOLD"
+                        elif goal_response_timed_out:
+                            reason = "goal response timeout"
                         else:
-                            self.get_logger().error("MoveIt did not acknowledge cancellation; retrying")
-                    else:
-                        self.get_logger().error("Cancellation response timed out; retrying")
-                    if not cancel_requested:
-                        self.spin_wait(0.2)
-                        continue
-
-                # After cancellation acknowledgement, wait for terminal action result.
-                # Never advance or return while the controller may still be executing.
-                rclpy.spin_once(self, timeout_sec=0.02)
-                self._sample_actual_pose_nonblocking()
-
-            if not result_future.done():
-                raise RuntimeError("ROS shutdown while waiting for MoveIt execution result")
-            wrapped_result = result_future.result()
-        finally:
-            self.active_execute_goal = None
-
-        if self.stop_requested:
-            try:
-                stopped_pose = self.get_tcp_pose(timeout=2.0)
-                self.get_logger().warning(
-                    "STOP & HOLD final TCP pose: "
-                    f"x={stopped_pose[0]:.6f}, y={stopped_pose[1]:.6f}, "
-                    f"z={stopped_pose[2]:.6f}"
+                            reason = "execution timeout"
+                        self.get_logger().error(
+                            f"{reason}: requesting cancellation of active MoveIt trajectory"
+                        )
+                        cancel_future = goal_handle.cancel_goal_async()
+                        cancel_start = time.monotonic()
+                        while rclpy.ok() and not cancel_future.done():
+                            if time.monotonic() - cancel_start > 5.0:
+                                break
+                            rclpy.spin_once(self, timeout_sec=0.02)
+                            self._sample_actual_pose_nonblocking()
+                        if cancel_future.done():
+                            cancel_response = cancel_future.result()
+                            if cancel_response and cancel_response.goals_canceling:
+                                cancel_requested = True
+                                self.get_logger().warning(
+                                    "MoveIt acknowledged cancellation; waiting for terminal action result"
+                                )
+                            else:
+                                self.get_logger().error("MoveIt did not acknowledge cancellation; retrying")
+                        else:
+                            self.get_logger().error("Cancellation response timed out; retrying")
+                        if not cancel_requested:
+                            self.spin_wait(0.2)
+                            continue
+    
+                    # After cancellation acknowledgement, wait for terminal action result.
+                    # Never advance or return while the controller may still be executing.
+                    rclpy.spin_once(self, timeout_sec=0.02)
+                    self._sample_actual_pose_nonblocking()
+    
+                if not result_future.done():
+                    raise RuntimeError("ROS shutdown while waiting for MoveIt execution result")
+                wrapped_result = result_future.result()
+            finally:
+                self.active_execute_goal = None
+    
+            if self.stop_requested:
+                try:
+                    stopped_pose = self.get_tcp_pose(timeout=2.0)
+                    self.get_logger().warning(
+                        "STOP & HOLD final TCP pose: "
+                        f"x={stopped_pose[0]:.6f}, y={stopped_pose[1]:.6f}, "
+                        f"z={stopped_pose[2]:.6f}"
+                    )
+                except Exception as exc:
+                    self.get_logger().error(f"Could not read TCP pose after stop: {exc}")
+                raise StopRequested(
+                    "MoveIt cancellation reached a terminal action result; playback stopped"
                 )
-            except Exception as exc:
-                self.get_logger().error(f"Could not read TCP pose after stop: {exc}")
-            raise StopRequested(
-                "MoveIt cancellation reached a terminal action result; playback stopped"
-            )
-        if execution_timed_out:
-            raise RuntimeError(
-                "MoveIt execution exceeded 120 seconds; cancellation reached a "
-                "terminal action result and playback was aborted"
-            )
-        if wrapped_result is None:
-            raise RuntimeError("MoveIt returned no result")
-        error_code = wrapped_result.result.error_code.val
-        if error_code != 1:
-            raise RuntimeError(f"MoveIt execution error: {error_code}")
-        self.get_logger().info("MoveIt trajectory execution completed")
+            if execution_timed_out:
+                raise RuntimeError(
+                    "MoveIt execution exceeded 120 seconds; cancellation reached a "
+                    "terminal action result and playback was aborted"
+                )
+            if wrapped_result is None:
+                raise RuntimeError("MoveIt returned no result")
+            error_code = wrapped_result.result.error_code.val
+            if error_code != 1:
+                raise RuntimeError(f"MoveIt execution error: {error_code}")
+            self.get_logger().info("MoveIt trajectory execution completed")
+    
+        finally:
+            self.set_servo_paused(False)
 
     # ========================================================
     # Servo command frame conversion
@@ -1944,35 +2001,50 @@ class OpenArmXCSVCircle(Node):
     # Trigger services
     # ========================================================
 
-    def call_trigger(self, client, service_name, allow_stop=False):
-        if not client.wait_for_service(timeout_sec=10.0):
-            raise RuntimeError(
-                f"Service unavailable: {service_name}"
-            )
-
-        future = client.call_async(Trigger.Request())
-
-        response = self.wait_future(
-            future,
-            5.0,
-            service_name,
-            check_stop=not allow_stop
+    def set_servo_command_type_twist(self):
+        """Select TWIST mode before this node publishes any TwistStamped command."""
+        service_name = "/servo_node/switch_command_type"
+        self.get_logger().info(
+            f"Waiting for MoveIt Servo command-type service: {service_name}"
         )
-
-        if response is None:
+        if not self.servo_command_type_client.wait_for_service(timeout_sec=15.0):
             raise RuntimeError(
-                f"No response from {service_name}"
+                f"MoveIt Servo command-type service unavailable: {service_name}. "
+                "Start servo_left.launch.py before running the CSV player."
             )
 
-        if not response.success:
+        request = ServoCommandType.Request()
+        request.command_type = ServoCommandType.Request.TWIST
+        future = self.servo_command_type_client.call_async(request)
+        response = self.wait_future(
+            future, 5.0, f"{service_name} (TWIST)", check_stop=False
+        )
+        if response is None or not response.success:
             raise RuntimeError(
-                f"{service_name} failed: {response.message}"
+                "MoveIt Servo rejected TWIST command mode; "
+                "CSV playback is aborted to prevent invalid commands."
             )
 
         self.get_logger().info(
-            f"{service_name}: {response.message}"
+            "MoveIt Servo command type successfully set to TWIST."
         )
 
+    def set_servo_paused(self, paused, allow_stop=False):
+        """Jazzy MoveIt Servo: SetBool true pauses; false resumes."""
+        service_name = "/servo_node/pause_servo"
+        if not self.pause_servo_client.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError(f"Service unavailable: {service_name}")
+        request = SetBool.Request()
+        request.data = bool(paused)
+        future = self.pause_servo_client.call_async(request)
+        response = self.wait_future(
+            future, 5.0, service_name, check_stop=not allow_stop
+        )
+        if response is None or not response.success:
+            message = "no response" if response is None else response.message
+            raise RuntimeError(f"{service_name} failed: {message}")
+        state = "PAUSED" if paused else "RESUMED"
+        self.get_logger().info(f"MoveIt Servo {state}: {response.message}")
         return response
 
     # ========================================================
@@ -2010,16 +2082,18 @@ class OpenArmXCSVCircle(Node):
         success = False
 
         try:
-            self.call_trigger(
-                self.start_servo_client,
-                "/servo_node/start_servo"
-            )
-            status_wait_start = time.monotonic()
+            servo_start_request_time = time.monotonic()
+            self.set_servo_paused(False)
+            status_deadline = time.monotonic() + 2.0
             while rclpy.ok():
-                if self.servo_status_received_at is not None:
+                received_at = self.servo_status_received_at
+                if (
+                    received_at is not None
+                    and received_at >= servo_start_request_time
+                ):
                     self.check_servo_status()
                     break
-                if time.monotonic() - status_wait_start > 2.0:
+                if time.monotonic() >= status_deadline:
                     raise RuntimeError(
                         "Timed out waiting for a fresh MoveIt Servo status after start"
                     )
@@ -2127,11 +2201,7 @@ class OpenArmXCSVCircle(Node):
                 )
 
             try:
-                self.call_trigger(
-                    self.stop_servo_client,
-                    "/servo_node/stop_servo",
-                    allow_stop=True
-                )
+                self.set_servo_paused(True, allow_stop=True)
             except Exception as exc:
                 self.get_logger().error(
                     f"Servo stop failed: {exc}"
@@ -2243,6 +2313,33 @@ class OpenArmXCSVCircle(Node):
                 "Waypoint final tolerance verification failed"
             )
 
+
+    # ========================================================
+    # Execution preflight
+    # ========================================================
+
+    def preflight_execution_interfaces(self):
+        """Fail before motion if any required MoveIt/Servo interface is absent."""
+        checks = (
+            (self.cartesian_client, "/compute_cartesian_path"),
+            (self.pause_servo_client, "/servo_node/pause_servo"),
+        )
+
+        for client, name in checks:
+            if not client.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError(f"Required service unavailable: {name}")
+
+        if not self.execute_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError("Required action server unavailable: /execute_trajectory")
+
+        # Servo commands are expressed in robot_link_command_frame.
+        # Resolve its TF now, rather than discovering a frame mismatch during correction.
+        self.get_command_frame_orientation()
+
+        self.get_logger().info(
+            "Execution preflight passed: MoveIt, Servo services, action server and command-frame TF"
+        )
+
     # ========================================================
     # Main workflow
     # ========================================================
@@ -2294,6 +2391,13 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.wait_for_tf()
+
+        if self.execute_enabled:
+            self.preflight_execution_interfaces()
+
+            # This player publishes TwistStamped to delta_twist_cmds.
+            # Servo must be explicitly switched from UNSET to TWIST first.
+            self.set_servo_command_type_twist()
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
@@ -2442,11 +2546,7 @@ def main():
                 pass
 
             try:
-                node.call_trigger(
-                    node.stop_servo_client,
-                    "/servo_node/stop_servo",
-                    allow_stop=True
-                )
+                node.set_servo_paused(True, allow_stop=True)
             except Exception:
                 pass
 
