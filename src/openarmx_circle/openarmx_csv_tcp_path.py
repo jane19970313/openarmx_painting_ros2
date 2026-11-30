@@ -51,7 +51,7 @@ class OpenArmXCSVCircle(Node):
         ]
 
         default_csv = os.path.expanduser(
-            '~/Work/openarmx_painting_ros2/src/openarmx_circle/final.csv'
+            '~/Work/openarmx_painting_ros2/src/openarmx_test/84.csv'
         )
         self.csv_file = os.environ.get('OPENARMX_CSV', default_csv)
         self.max_csv_jump = 0.50
@@ -63,8 +63,8 @@ class OpenArmXCSVCircle(Node):
 
         self.approach_position_tolerance = 0.005
         self.approach_orientation_tolerance = 0.02
-        self.verify_position_tolerance = 0.03
-        self.verify_orientation_tolerance = math.radians(2.0)
+        self.verify_position_tolerance = 0.01
+        self.verify_orientation_tolerance = math.radians(3.0)
 
         self.max_step = 0.0025
         self.jump_threshold = 0.0
