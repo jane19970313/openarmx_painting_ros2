@@ -227,7 +227,7 @@ class OpenArmXCSVCircle(Node):
             os.environ.get(
                 "OPENARMX_CSV",
                 "~/Work/openarmx_painting_ros2/src/openarmx_test/"
-                "test_angle_1.csv"
+                "84.csv"
             )
         )
 
@@ -247,19 +247,19 @@ class OpenArmXCSVCircle(Node):
         )
 
         # Accuracy
-        self.position_tolerance = 0.005
-        self.orientation_tolerance = math.radians(2.0)
+        self.position_tolerance = 0.03
+        self.orientation_tolerance = math.radians(8.0)
 
         # CSV validation and within-group Servo path discretization.
         self.max_csv_jump = 0.50
         self.servo_path_spacing = float(
-            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.01")
+            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.02")
         )
         self.servo_path_angular_spacing = math.radians(
-            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "5.0"))
+            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "6.0"))
         )
         self.servo_path_speed = float(
-            os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.050")
+            os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.015")
         )
         if (
             self.servo_path_spacing <= 0.0
@@ -269,16 +269,16 @@ class OpenArmXCSVCircle(Node):
             raise ValueError("Servo path spacing and path speed must be > 0")
 
         # Servo
-        self.servo_rate = 100.0
+        self.servo_rate = 50.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
         # Faster coarse correction; proportional control naturally slows near target.
         # Hard TCP speed limits. The default linear limit is 15 mm/s.
         self.max_linear_speed = float(
-            os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.75")
+            os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.020")
         )
         self.max_angular_speed = float(
-            os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.25")
+            os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.12")
         )
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
@@ -423,6 +423,8 @@ class OpenArmXCSVCircle(Node):
             f"Execution enabled: {self.execute_enabled}"
         )
 
+        self.cnt = 0
+
     # ========================================================
     # ROS callbacks
     # ========================================================
@@ -430,6 +432,27 @@ class OpenArmXCSVCircle(Node):
     def joint_state_callback(self, msg):
         self.joint_state = msg
         self.joint_state_received_at = time.monotonic()
+
+        self.cnt = self.cnt + 1
+        i = 0
+        if self.cnt is 50:
+            self.get_logger().info("========================= JOINT STATE CHECK ============================")
+            for name in self.joint_names:
+                i = i + 1
+                low, high = self.joint_limits[name]
+
+                # Keep the configured safety margin away from BOTH installed
+                # physical joint-limit ends.
+                safe_low = low + 0.08
+                safe_high = high - 0.08
+
+                self.get_logger().info(
+                    f"{name}: "
+                    f"min={(self.joint_state.position[i - 1] - safe_low):.5f}, "
+                    f"max={(safe_high - self.joint_state.position[i - 1]):.5f}, "
+                    f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
+                )
+            self.cnt = 0
 
     def servo_status_callback(self, msg):
         self.servo_status = int(msg.code)
