@@ -51,6 +51,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPo
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import Constraints, PositionConstraint, OrientationConstraint, BoundingVolume
 from shape_msgs.msg import SolidPrimitive
+from moveit_msgs.srv import ServoCommandType
 
 
 class JointLimitMarginError(RuntimeError):
@@ -246,19 +247,19 @@ class OpenArmXCSVCircle(Node):
         )
 
         # Accuracy
-        self.position_tolerance = 0.03
+        self.position_tolerance = 0.005
         self.orientation_tolerance = math.radians(2.0)
 
         # CSV validation and within-group Servo path discretization.
         self.max_csv_jump = 0.50
         self.servo_path_spacing = float(
-            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.002")
+            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.01")
         )
         self.servo_path_angular_spacing = math.radians(
-            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "2.0"))
+            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "5.0"))
         )
         self.servo_path_speed = float(
-            os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.010")
+            os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.050")
         )
         if (
             self.servo_path_spacing <= 0.0
@@ -274,10 +275,10 @@ class OpenArmXCSVCircle(Node):
         # Faster coarse correction; proportional control naturally slows near target.
         # Hard TCP speed limits. The default linear limit is 15 mm/s.
         self.max_linear_speed = float(
-            os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015")
+            os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.75")
         )
         self.max_angular_speed = float(
-            os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08")
+            os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.25")
         )
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
@@ -391,6 +392,13 @@ class OpenArmXCSVCircle(Node):
         self.pause_servo_client = self.create_client(
             SetBool,
             "/servo_node/pause_servo"
+        )
+
+        # MoveIt Servo starts with CommandType::UNSET in ROS 2 Jazzy.
+        # This player publishes TwistStamped, so select TWIST before playback.
+        self.servo_command_type_client = self.create_client(
+            ServoCommandType,
+            "/servo_node/switch_command_type"
         )
 
         # Actions
@@ -1320,6 +1328,34 @@ class OpenArmXCSVCircle(Node):
     # Trigger services
     # ========================================================
 
+    def set_servo_command_type_twist(self):
+        """Select TWIST mode before this node publishes any TwistStamped command."""
+        service_name = "/servo_node/switch_command_type"
+        self.get_logger().info(
+            f"Waiting for MoveIt Servo command-type service: {service_name}"
+        )
+        if not self.servo_command_type_client.wait_for_service(timeout_sec=15.0):
+            raise RuntimeError(
+                f"MoveIt Servo command-type service unavailable: {service_name}. "
+                "Start servo_left.launch.py before running the CSV player."
+            )
+
+        request = ServoCommandType.Request()
+        request.command_type = ServoCommandType.Request.TWIST
+        future = self.servo_command_type_client.call_async(request)
+        response = self.wait_future(
+            future, 5.0, f"{service_name} (TWIST)"
+        )
+        if response is None or not response.success:
+            raise RuntimeError(
+                "MoveIt Servo rejected TWIST command mode; "
+                "CSV playback is aborted to prevent invalid commands."
+            )
+
+        self.get_logger().info(
+            "MoveIt Servo command type successfully set to TWIST."
+        )
+
     def set_servo_paused(self, paused, allow_stop=False):
         """Jazzy MoveIt Servo: SetBool true pauses; false resumes."""
         service_name = "/servo_node/pause_servo"
@@ -1421,6 +1457,11 @@ class OpenArmXCSVCircle(Node):
                     )
                     self.last_servo_log = now
 
+                self.get_logger().info(
+                    "TCP error: "
+                    f"{position_error * 1000:.2f} mm, "
+                    f"{math.degrees(orientation_error):.2f} deg"
+                )
                 if (
                     position_error <= self.position_tolerance
                     and
@@ -1882,6 +1923,10 @@ class OpenArmXCSVCircle(Node):
 
         if self.execute_enabled:
             self.preflight_execution_interfaces()
+
+            # This player publishes TwistStamped to delta_twist_cmds.
+            # Servo must be explicitly switched from UNSET to TWIST first.
+            self.set_servo_command_type_twist()
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()

@@ -54,7 +54,7 @@ def generate_launch_description():
         "lower_singularity_threshold": 10.0,
         "hard_stop_singularity_threshold": 30.0,
         "leaving_singularity_threshold_multiplier": 2.0,
-        "joint_limit_margins": [0.10],
+        "joint_limit_margins": [0.0],
     }
 
     servo_node = Node(
