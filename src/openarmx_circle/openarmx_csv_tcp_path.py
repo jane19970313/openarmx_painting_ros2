@@ -56,14 +56,14 @@ class OpenArmXCSVCircle(Node):
         self.csv_file = os.environ.get('OPENARMX_CSV', default_csv)
         self.max_csv_jump = 0.50
 
-        self.velocity_scale = 0.20
-        self.acceleration_scale = 0.10
+        self.velocity_scale = 0.05 # 0.20
+        self.acceleration_scale = 0.025 # 0.10
         self.planning_time = 20.0
         self.planning_attempts = 10
 
         self.approach_position_tolerance = 0.005
         self.approach_orientation_tolerance = 0.02
-        self.verify_position_tolerance = 0.02
+        self.verify_position_tolerance = 0.02 # 0.02
         self.verify_orientation_tolerance = math.radians(5.0)
 
         self.max_step = 0.0025
