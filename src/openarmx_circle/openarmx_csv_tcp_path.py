@@ -15,6 +15,7 @@ from rclpy.action import ActionClient
 import tf2_ros
 
 from geometry_msgs.msg import Pose
+from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 
 from moveit_msgs.action import MoveGroup, ExecuteTrajectory
@@ -77,6 +78,21 @@ class OpenArmXCSVCircle(Node):
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+
+        # Live joint feedback used for 5 Hz actual-vs-planned diagnostics.
+        self.latest_joint_positions = {}
+        self.joint_state_sub = self.create_subscription(
+            JointState, '/joint_states', self.joint_state_callback, 20
+        )
+        self.joint_limits = {
+            'openarmx_left_joint1': (-3.344396, 0.905604),
+            'openarmx_left_joint2': (-3.2707963268, 0.1292036732),
+            'openarmx_left_joint3': (-1.57, 1.57),
+            'openarmx_left_joint4': (0.0, 1.8),
+            'openarmx_left_joint5': (-1.5, 1.5),
+            'openarmx_left_joint6': (-0.75, 0.75),
+            'openarmx_left_joint7': (-1.4, 1.4),
+        }
 
         self.move_group_client = ActionClient(
             self, MoveGroup, '/move_action'
@@ -628,6 +644,87 @@ class OpenArmXCSVCircle(Node):
 
         return best_point
 
+    def joint_state_callback(self, msg):
+        for name, position in zip(msg.name, msg.position):
+            if name in self.expected_joint_names:
+                self.latest_joint_positions[name] = position
+
+    @staticmethod
+    def trajectory_time_seconds(point):
+        return (
+            point.time_from_start.sec
+            + point.time_from_start.nanosec * 1e-9
+        )
+
+    def get_trajectory_target_at(self, trajectory, elapsed):
+        """Linearly interpolate the planned joint target at elapsed seconds."""
+        jt = trajectory.joint_trajectory
+        points = jt.points
+        if not points:
+            return None
+
+        names = list(jt.joint_names)
+        if elapsed <= self.trajectory_time_seconds(points[0]):
+            return dict(zip(names, points[0].positions))
+
+        for p0, p1 in zip(points[:-1], points[1:]):
+            t0 = self.trajectory_time_seconds(p0)
+            t1 = self.trajectory_time_seconds(p1)
+            if elapsed <= t1:
+                if t1 <= t0:
+                    return dict(zip(names, p1.positions))
+                ratio = max(0.0, min(1.0, (elapsed - t0) / (t1 - t0)))
+                return {
+                    name: a + ratio * (b - a)
+                    for name, a, b in zip(names, p0.positions, p1.positions)
+                }
+
+        return dict(zip(names, points[-1].positions))
+
+    def log_joint_tracking(self, label, trajectory, elapsed):
+        target = self.get_trajectory_target_at(trajectory, elapsed)
+        if target is None:
+            self.get_logger().warning(
+                f'[{label}] Joint diagnostic unavailable: empty trajectory.'
+            )
+            return
+
+        missing = [
+            name for name in self.expected_joint_names
+            if name not in self.latest_joint_positions
+        ]
+        if missing:
+            self.get_logger().warning(
+                f'[{label}] Waiting for /joint_states: {", ".join(missing)}'
+            )
+            return
+
+        lines = [
+            f'[{label}] JOINT TRACKING t={elapsed:.2f}s '
+            '(actual / target / error / lower..upper; deg)'
+        ]
+        for name in self.expected_joint_names:
+            actual = self.latest_joint_positions[name]
+            desired = target.get(name)
+            if desired is None:
+                lines.append(f'  {name}: target missing from trajectory')
+                continue
+
+            error = desired - actual
+            lower, upper = self.joint_limits[name]
+            within_limits = lower <= actual <= upper and lower <= desired <= upper
+            state = 'OK' if within_limits else 'LIMIT!'
+            short_name = name.rsplit('_', 1)[-1]
+            lines.append(
+                f'  {short_name}: actual={math.degrees(actual):+7.2f} '
+                f'target={math.degrees(desired):+7.2f} '
+                f'err={math.degrees(error):+7.2f} | '
+                f'lim=[{math.degrees(lower):+7.2f},'
+                f'{math.degrees(upper):+7.2f}] {state}'
+            )
+
+        self.get_logger().info('\\n'.join(lines))
+
     def log_tcp_tracking(self, label, reference_waypoints, elapsed):
         actual_pose = self.get_tcp_pose_once()
         if actual_pose is None:
@@ -723,6 +820,7 @@ class OpenArmXCSVCircle(Node):
                 self.log_tcp_tracking(
                     label, reference_waypoints, elapsed
                 )
+                self.log_joint_tracking(label, trajectory, elapsed)
                 next_log_time = now + 0.2
 
         if not result_future.done():
