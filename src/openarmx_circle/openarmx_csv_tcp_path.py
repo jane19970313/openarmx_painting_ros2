@@ -723,7 +723,7 @@ class OpenArmXCSVCircle(Node):
                 f'{math.degrees(upper):+7.2f}] {state}'
             )
 
-        self.get_logger().info('\\n'.join(lines))
+        self.get_logger().info('\n'.join(lines))
 
     def log_tcp_tracking(self, label, reference_waypoints, elapsed):
         actual_pose = self.get_tcp_pose_once()
