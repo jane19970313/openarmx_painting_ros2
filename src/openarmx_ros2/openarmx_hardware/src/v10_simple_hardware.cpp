@@ -167,10 +167,8 @@ hardware_interface::CallbackReturn OpenArmX_v10HW::on_init(
   std::string node_ns = node_namespace_.empty() ? "" : ("/" + node_namespace_);
   param_node_ = std::make_shared<rclcpp::Node>(node_name, node_ns);
 
-  // Initialize KP and KD values with defaults
-  // 注意：第8个值是夹爪，增大KP/KD可提高响应速度和阻尼
-  kp_values_ = {50.0, 50.0, 50.0, 50.0, 10.0, 10.0, 10.0, 50.0};  // 夹爪KP从10.0改为50.0
-  kd_values_ = {2.5, 2.5, 2.5, 2.5, 0.5, 0.5, 0.5, 2.5};          // 夹爪KD从0.5改为2.5（与大关节相同）
+  kp_values_ = {260.0, 260.0, 260.0, 260.0, 60.0, 60.0, 60.0, 50};
+  kd_values_ = {26.0,  26.0,  26.0,  26.0,  6,  6,  6,  2.5};    
 
   // Declare ROS2 parameters for KP and KD
   for (size_t i = 0; i < kp_values_.size(); ++i) {

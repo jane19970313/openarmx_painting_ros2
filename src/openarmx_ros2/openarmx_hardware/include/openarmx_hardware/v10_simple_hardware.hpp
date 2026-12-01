@@ -145,6 +145,7 @@ class OpenArmX_v10HW : public hardware_interface::SystemInterface {
   std::string arm_prefix_;
   std::string node_namespace_;
   bool hand_;
+  bool gripper_motor_enabled_;
   bool can_fd_;
   enum class ControlMode { MIT, CSP };
   ControlMode control_mode_ = ControlMode::MIT;

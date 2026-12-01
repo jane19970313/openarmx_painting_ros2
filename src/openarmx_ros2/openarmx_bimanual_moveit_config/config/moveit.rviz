@@ -10,7 +10,7 @@ Panels:
         - /MotionPlanning1/Planned Path1
         - /MarkerArray1
       Splitter Ratio: 0.5
-    Tree Height: 140
+    Tree Height: 160
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -92,7 +92,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-            Value: true
           openarmx_left_link0:
             Alpha: 1
             Show Axes: false
@@ -145,7 +144,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-            Value: true
           openarmx_right_hand:
             Alpha: 1
             Show Axes: false
@@ -285,7 +283,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-            Value: true
           openarmx_left_link0:
             Alpha: 1
             Show Axes: false
@@ -338,7 +335,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-            Value: true
           openarmx_right_hand:
             Alpha: 1
             Show Axes: false
@@ -450,50 +446,50 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 3.011838912963867
+      Distance: 1.9650871753692627
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -0.05883333832025528
-        Y: 0.2625991404056549
-        Z: 0.3334124982357025
+        X: 0.04730707406997681
+        Y: 0.07244529575109482
+        Z: 0.32393890619277954
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.20500001311302185
+      Pitch: 0.06500012427568436
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.37200024724006653
+      Yaw: 1.6870077848434448
     Saved:
       - Class: rviz_default_plugins/Orbit
-        Distance: 3.011838912963867
+        Distance: 1.3624029159545898
         Enable Stereo Rendering:
           Stereo Eye Separation: 0.05999999865889549
           Stereo Focal Distance: 1
           Swap Stereo Eyes: false
           Value: false
         Focal Point:
-          X: -0.05883333832025528
-          Y: 0.2625991404056549
-          Z: 0.3334124982357025
+          X: 0.04730707406997681
+          Y: 0.07244529575109482
+          Z: 0.32393890619277954
         Focal Shape Fixed Size: true
         Focal Shape Size: 0.05000000074505806
         Invert Z Axis: false
         Name: Orbit
         Near Clip Distance: 0.009999999776482582
-        Pitch: 0.20500001311302185
+        Pitch: -0.17000001668930054
         Target Frame: world
         Value: Orbit (rviz_default_plugins)
-        Yaw: 0.37200024724006653
+        Yaw: 0.007006168365478516
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 896
+  Height: 1043
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -502,9 +498,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd00000001000000000000036a00000322fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000004400fffffffb000000100044006900730070006c006100790073010000003f000000cc000000cc00fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000111000001a10000019600fffffffb0000000800480065006c0070000000029a0000006e0000006f00fffffffb0000000a0056006900650077007301000002b8000000a9000000a900ffffff000001900000032200000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000003a3000003b5fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c0069006400650072010000003f0000004b0000004400fffffffb000000100044006900730070006c0061007900730100000090000000e0000000cc00fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000176000001be0000019600fffffffb0000000800480065006c0070000000029a0000006e0000006f00fffffffb0000000a00560069006500770073010000033a000000ba000000a900ffffff000003d7000003b500000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  Width: 1280
-  X: 66
-  Y: 32
+  Width: 1920
+  X: 1680
+  Y: 0

@@ -21,7 +21,6 @@ moveit_simple_controller_manager:
   controller_names:
     - left_joint_trajectory_controller
     - right_joint_trajectory_controller
-    - left_gripper_controller
     - right_gripper_controller
 
   left_joint_trajectory_controller:
@@ -47,12 +46,6 @@ moveit_simple_controller_manager:
       - openarmx_right_joint6
       - openarmx_right_joint7
     action_ns: follow_joint_trajectory
-    default: true
-  left_gripper_controller:
-    type: GripperCommand
-    joints:
-      - openarmx_left_finger_joint1
-    action_ns: gripper_cmd
     default: true
   right_gripper_controller:
     type: GripperCommand

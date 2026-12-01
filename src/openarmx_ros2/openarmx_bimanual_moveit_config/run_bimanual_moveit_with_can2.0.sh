@@ -97,6 +97,29 @@ echo ""
 # Check if launch file exists
 if ros2 pkg list 2>/dev/null | grep -q "openarmx_bimanual_moveit_config"; then
     echo "Package openarmx_bimanual_moveit_config found"
+
+    # OpenArmX motor pre-check using isolated Python 3.10
+    echo
+    echo "===== OpenArmX Motor Pre-check ====="
+
+    PY310="/home/hs/miniconda3/envs/3.10/bin/python"
+    MOTOR_CHECK="$SCRIPT_DIR/check_motor_status_py310.py"
+
+    if [ ! -x "$PY310" ]; then
+        echo "ERROR: Python 3.10 not found: $PY310"
+        exit 1
+    fi
+
+    if [ ! -f "$MOTOR_CHECK" ]; then
+        echo "ERROR: Motor check script not found: $MOTOR_CHECK"
+        exit 1
+    fi
+
+    env -u PYTHONPATH -u PYTHONHOME \
+        "$PY310" "$MOTOR_CHECK"
+
+    echo "Motor pre-check passed."
+
     # Launch MoveIt demo with CAN 2.0 configuration
     ros2 launch openarmx_bimanual_moveit_config demo.launch.py can_fd:=false
 else

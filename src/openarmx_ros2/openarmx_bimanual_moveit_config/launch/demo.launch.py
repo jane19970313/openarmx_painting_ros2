@@ -35,7 +35,7 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from moveit_configs_utils import MoveItConfigsBuilder
 
-from openarmx_arm_driver import Robot
+# from openarmx_arm_driver import Robot
 from math import pi
 import tempfile
 
@@ -156,22 +156,83 @@ def controller_spawner(context: LaunchContext, robot_controller):
         )
     ]
 
-def check_motor_status():
-    try:
-        robot = Robot(right_can_channel='can0', left_can_channel='can1')
-        result = robot.get_all_status()
-        robot.shutdown()
-        for arm, values in result.items():
-            for motor_id, status in values.items():
-                angle = status['angle']
-                print(f'\033[92m[INFO] arm_{arm} 第{motor_id}关节，电机角度：{abs(angle)} \033[0m')
-                if abs(angle) > 30 * pi / 180:
-                    raise Exception(f'\033[91m{arm} 第{motor_id}关节，角度偏离零点位置大于30度！请停电后手动将机械臂各关节调整至零点位置！再上电启动本脚本！\033[0m')
-    except Exception as e:
-        raise Exception(f'\033[91m电机通信失败或数据解析失败！请检查电机连接！\033[0m')
+# def check_motor_status():
+#     robot = None
 
-    # 所有电机检测成功，打印绿色成功信息
-    print('\033[92m[INFO] 所有电机检测成功，角度在安全范围内！即将启动机械臂！\033[0m')
+#     try:
+#         robot = Robot(
+#             right_can_channel='can0',
+#             left_can_channel='can1'
+#         )
+
+#         # The physical left gripper motor (ID 8) has been removed.
+#         # Keep the right arm unchanged.
+#         robot.right_arm.motor_ids = list(range(1, 9))
+#         robot.left_arm.motor_ids = list(range(1, 8))
+
+#         print("[INFO] Right arm motor IDs:", robot.right_arm.motor_ids)
+#         print("[INFO] Left arm motor IDs:", robot.left_arm.motor_ids)
+
+#         result = robot.get_all_status()
+
+#         for arm_name, expected_ids in (
+#             ('right', range(1, 9)),
+#             ('left', range(1, 8)),
+#         ):
+#             values = result.get(arm_name)
+
+#             if not isinstance(values, dict):
+#                 raise RuntimeError(
+#                     f"{arm_name} arm: invalid status response"
+#                 )
+
+#             for motor_id in expected_ids:
+#                 status = values.get(motor_id)
+
+#                 if not isinstance(status, dict):
+#                     raise RuntimeError(
+#                         f"{arm_name} motor {motor_id}: "
+#                         "no valid feedback received"
+#                     )
+
+#                 if 'angle' not in status:
+#                     raise RuntimeError(
+#                         f"{arm_name} motor {motor_id}: "
+#                         "angle field missing"
+#                     )
+
+#                 angle = status['angle']
+
+#                 if not isinstance(angle, (int, float)):
+#                     raise RuntimeError(
+#                         f"{arm_name} motor {motor_id}: "
+#                         f"invalid angle value: {angle!r}"
+#                     )
+
+#                 print(
+#                     f"[INFO] {arm_name} motor {motor_id}, "
+#                     f"angle: {angle:.6f} rad"
+#                 )
+
+#                 if abs(angle) > 30 * pi / 180:
+#                     raise RuntimeError(
+#                         f"{arm_name} motor {motor_id}: "
+#                         "angle exceeds 30 degrees from zero"
+#                     )
+
+#         print(
+#             "[INFO] All expected motor feedback received. "
+#             "Angles are within the 30-degree safety range."
+#         )
+
+#     except Exception as e:
+#         raise RuntimeError(
+#             f"Motor communication/status check failed: {e}"
+#         ) from e
+
+#     finally:
+#         if robot is not None:
+#             robot.shutdown()
 
 
 def effort_controller_spawner(context: LaunchContext):
@@ -235,7 +296,7 @@ def gravity_comp_node_launcher(
 
 
 def generate_launch_description():
-    check_motor_status()
+    # check_motor_status()
     declared_arguments = [
         DeclareLaunchArgument(
             "description_package",
@@ -326,12 +387,17 @@ def generate_launch_description():
     controller_spawner_func = OpaqueFunction(
         function=controller_spawner, args=[robot_controller])
 
+    
+    # Right gripper only (left gripper disabled)
     gripper_spawner = Node(
         package="controller_manager",
         executable="spawner",
-        arguments=["left_gripper_controller",
-                   "right_gripper_controller", "-c", "/controller_manager"],
+        arguments=[
+            "right_gripper_controller",
+            "-c", "/controller_manager"
+        ],
     )
+
 
     delayed_jsb = TimerAction(period=2.0, actions=[jsb_spawner])
     delayed_arm_ctrl = TimerAction(
@@ -379,7 +445,13 @@ def generate_launch_description():
         package="moveit_ros_move_group",
         executable="move_group",
         output="screen",
-        parameters=[moveit_params],
+        parameters=[
+            moveit_params,
+            {
+                "capabilities":
+                    "move_group/ExecuteTaskSolutionCapability"
+            },
+        ],
     )
 
     rviz_cfg = os.path.join(

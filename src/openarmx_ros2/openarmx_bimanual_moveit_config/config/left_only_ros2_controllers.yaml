@@ -4,7 +4,7 @@
 
 controller_manager:
   ros__parameters:
-    update_rate: 50
+    update_rate: 40
     left_joint_trajectory_controller:
       type: joint_trajectory_controller/JointTrajectoryController
     left_gripper_controller:

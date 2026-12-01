@@ -13,7 +13,7 @@
 
 controller_manager:
   ros__parameters:
-    update_rate: 50  # Hz
+    update_rate: 40  # Hz
 
     joint_state_broadcaster:
       type: joint_state_broadcaster/JointStateBroadcaster
@@ -27,8 +27,6 @@ controller_manager:
     left_joint_trajectory_controller:
       type: joint_trajectory_controller/JointTrajectoryController
 
-    left_gripper_controller:
-      type: position_controllers/GripperActionController
 
     right_forward_position_controller:
       type: forward_command_controller/ForwardCommandController
@@ -62,7 +60,6 @@ left_forward_position_controller:
       - openarmx_left_joint5
       - openarmx_left_joint6
       - openarmx_left_joint7
-      - openarmx_left_finger_joint1  # 加入夹爪，8DOF模式
     interface_name: position
     command_interfaces:
       - position
@@ -108,21 +105,6 @@ left_joint_trajectory_controller:
     constraints:
       stopped_velocity_tolerance: 0.01 # Defaults to 0.01
       goal_time: 0.0 # Defaults to 0.0 (start immediately)
-
-left_gripper_controller:
-  ros__parameters:
-    joint: openarmx_left_finger_joint1
-    command_interfaces:
-      - position
-    state_interfaces:
-      - position
-      - effort
-    goal_tolerance: 0.001
-    max_effort: 14.0
-    allow_stalling: true
-    stall_velocity_threshold: 0.001
-    stall_timeout: 10.0
-
 
 right_forward_position_controller:
   ros__parameters:

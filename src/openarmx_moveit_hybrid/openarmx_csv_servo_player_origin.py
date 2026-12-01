@@ -247,16 +247,16 @@ class OpenArmXCSVCircle(Node):
         )
 
         # Accuracy
-        self.position_tolerance = 0.03
-        self.orientation_tolerance = math.radians(8.0)
+        self.position_tolerance = 0.02
+        self.orientation_tolerance = math.radians(6.0)
 
         # CSV validation and within-group Servo path discretization.
         self.max_csv_jump = 0.50
         self.servo_path_spacing = float(
-            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.02")
+            os.environ.get("OPENARMX_SERVO_PATH_SPACING", "0.015")
         )
         self.servo_path_angular_spacing = math.radians(
-            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "6.0"))
+            float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPACING_DEG", "3.0"))
         )
         self.servo_path_speed = float(
             os.environ.get("OPENARMX_SERVO_PATH_SPEED", "0.015")
@@ -269,7 +269,7 @@ class OpenArmXCSVCircle(Node):
             raise ValueError("Servo path spacing and path speed must be > 0")
 
         # Servo
-        self.servo_rate = 50.0
+        self.servo_rate = 40.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
         # Faster coarse correction; proportional control naturally slows near target.
